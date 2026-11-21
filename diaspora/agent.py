@@ -11,11 +11,15 @@ Two protocols:
           must print one JSON object on stdout.
 """
 
+import glob
 import json
 import os
+import re
+import signal
 import subprocess
 import threading
 import time
+import uuid
 
 TRIAGE_TOOLS = ["Read", "Grep", "Glob", "Bash(git show *)", "Bash(git log *)",
                 "Bash(git diff *)", "Bash(git grep *)", "Bash(git ls-tree *)",
@@ -65,38 +69,72 @@ class Agent:
                 ["--disallowedTools"] + PORT_DENY
         return cmd
 
-    def ask(self, mode, prompt, schema, cwd):
-        """Run the agent; return its JSON answer as a dict, or None."""
+    def ask(self, mode, prompt, schema, cwd, about="", sha=""):
+        """Run the agent; return its JSON answer as a dict, or None.
+
+        While it runs, <log_dir>/<stamp>.running says so (pid, session,
+        what it is about), for `calls()`, `transcript()` and `kill()`;
+        afterwards the same record is <stamp>.call.
+        """
         self.last_error = None
         if not self.enabled:
             self.last_error = "no agent"
             return None
         cmd = self._command(mode, schema)
+        session = None
+        if self.conf.protocol != "plain":
+            session = str(uuid.uuid4())       # names its transcript
+            cmd += ["--session-id", session]
         env = dict(os.environ, DIASPORA_AGENT_MODE=mode,
                    DIASPORA_SCHEMA=json.dumps(schema))
         with self._lock:
             self.calls += 1
-            stamp = "%s-%03d-%s" % (time.strftime("%H%M%S"), self.calls,
-                                    mode)
+            stamp = "%s-%d-%03d-%s" % (time.strftime("%H%M%S"), os.getpid(),
+                                       self.calls, mode)
         os.makedirs(self.log_dir, exist_ok=True)
-        with open(os.path.join(self.log_dir, stamp + ".prompt"), "w",
-                  encoding="utf-8") as handle:
+        base = os.path.join(self.log_dir, stamp)
+        with open(base + ".prompt", "w", encoding="utf-8") as handle:
             handle.write(prompt)
         try:
-            proc = subprocess.run(cmd, cwd=cwd, input=prompt, env=env,
-                                  capture_output=True, text=True,
-                                  errors="replace", timeout=self.conf.timeout)
-        except subprocess.TimeoutExpired:
-            self.last_error = "timed out after %ds" % self.conf.timeout
-            return None
+            # its own process group: Kill stops what it started too
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, text=True,
+                                    errors="replace", stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE,
+                                    start_new_session=True)
         except OSError as exc:
             self.last_error = str(exc)
             return None
-        with open(os.path.join(self.log_dir, stamp + ".answer"), "w",
-                  encoding="utf-8") as handle:
-            handle.write(proc.stdout)
-            if proc.stderr:
-                handle.write("\n--- stderr ---\n" + proc.stderr)
+        record = {"mode": mode, "about": about, "sha": sha,
+                  "session": session, "pid": proc.pid, "cwd": cwd,
+                  "started": time.time(), "protocol": self.conf.protocol}
+        _write_json(base + ".running", record)
+        timed_out = False
+        try:
+            out, err = proc.communicate(prompt, timeout=self.conf.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _killpg(proc.pid)
+            out, err = proc.communicate()
+        killed = _read_json(base + ".running").get("killed")
+        record.update(ended=time.time(), rc=proc.returncode,
+                      killed=bool(killed), timed_out=timed_out)
+        _write_json(base + ".call", record)
+        try:
+            os.unlink(base + ".running")
+        except OSError:
+            pass
+        with open(base + ".answer", "w", encoding="utf-8") as handle:
+            handle.write(out)
+            if err:
+                handle.write("\n--- stderr ---\n" + err)
+        if killed:
+            self.last_error = "stopped by you (Kill)"
+            return None
+        if timed_out:
+            self.last_error = "timed out after %ds" % self.conf.timeout
+            return None
+        proc = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
         if self.verbose and proc.stderr:
             print(proc.stderr, end="")
         if proc.returncode:
@@ -148,3 +186,216 @@ def _json_object(text):
             start = text.rfind("{", 0, start)
         end = text.rfind("}", 0, end)
     return None
+
+
+# -- the calls, for the page: what is running, its transcript, Kill ---------------
+
+def _write_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle)
+    os.replace(tmp, path)
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _killpg(pid):
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+CALL_ID = re.compile(r"^[\w.-]+/[\w.-]+$")
+
+
+def _call_path(logs, call_id):
+    """The record of call `call_id` ("<log dir>/<stamp>") under `logs`."""
+    if not CALL_ID.match(call_id or "") or ".." in call_id:
+        return None
+    for ext in (".running", ".call"):
+        path = os.path.join(logs, call_id + ext)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _summary(logs, path):
+    data = _read_json(path)
+    call_id = os.path.relpath(path, logs).rsplit(".", 1)[0]
+    running = path.endswith(".running") and _alive(data.get("pid"))
+    end = data.get("ended") or (None if running else os.path.getmtime(path))
+    return {"id": call_id, "mode": data.get("mode", "?"),
+            "about": data.get("about", ""), "sha": data.get("sha", ""),
+            "started": data.get("started"), "ended": end,
+            "running": running, "killed": bool(data.get("killed")),
+            "transcript": bool(data.get("session")),
+            "status": "working" if running else "stopped by you"
+            if data.get("killed") else "timed out" if data.get("timed_out")
+            else "gone" if path.endswith(".running") else
+            "done" if data.get("rc") == 0 else "failed (exit %s)"
+            % data.get("rc")}
+
+
+def running_calls(logs):
+    """The agent calls at work now, under .git/diaspora/logs."""
+    out = [_summary(logs, p) for p in glob.glob(os.path.join(
+        logs, "*", "*.running"))]
+    return sorted((c for c in out if c["running"]),
+                  key=lambda c: c["started"] or 0)
+
+
+def recent_calls(logs, limit=20):
+    """The calls at work, then the latest finished ones."""
+    paths = glob.glob(os.path.join(logs, "*", "*.running")) + \
+        sorted(glob.glob(os.path.join(logs, "*", "*.call")),
+               key=os.path.getmtime, reverse=True)[:limit]
+    out = [_summary(logs, p) for p in paths]
+    return sorted(out, key=lambda c: (not c["running"],
+                                      -(c["started"] or 0)))
+
+
+def kill(logs, call_id):
+    """Stop a call at work; False if it is not running."""
+    path = _call_path(logs, call_id)
+    if not path or not path.endswith(".running"):
+        return False
+    data = _read_json(path)
+    if not _alive(data.get("pid")):
+        return False
+    data["killed"] = True
+    _write_json(path, data)
+    _killpg(int(data["pid"]))
+    return True
+
+
+def _transcript_file(session):
+    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser(
+        "~/.claude")
+    hits = glob.glob(os.path.join(home, "projects", "*", session + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def _tool_line(name, data):
+    data = data if isinstance(data, dict) else {}
+    for key in ("description", "command", "pattern", "file_path", "path",
+                "prompt"):
+        if data.get(key):
+            more = ""
+            if key == "description" and data.get("command"):
+                more = "\n$ " + str(data["command"])
+            elif key == "pattern" and data.get("path"):
+                more = " in " + str(data["path"])
+            return "%s: %s%s" % (name, data[key], more)
+    return "%s %s" % (name, json.dumps(data)[:300])
+
+
+def _result_text(content):
+    if isinstance(content, list):
+        content = "\n".join(str(c.get("text", "")) for c in content
+                            if isinstance(c, dict))
+    return str(content or "")
+
+
+def transcript(logs, call_id, cap=1500):
+    """{"call": summary, "steps": [{t, kind, text}]}: what the agent did.
+
+    kind: prompt, thinking, text, tool, result, error, answer, note.  For
+    `claude` the steps come from its own session transcript (it writes as
+    it goes); other agents leave only the prompt and the answer.
+    """
+    path = _call_path(logs, call_id)
+    if not path:
+        raise ValueError("no such agent call")
+    data = _read_json(path)
+    call = _summary(logs, path)
+    base = path.rsplit(".", 1)[0]
+    steps = []
+    try:
+        with open(base + ".prompt", encoding="utf-8") as handle:
+            steps.append({"t": data.get("started"), "kind": "prompt",
+                          "text": handle.read()})
+    except OSError:
+        pass
+    session = data.get("session")
+    found = _transcript_file(session) if session else None
+    if session and not found:
+        steps.append({"t": None, "kind": "note", "text":
+                      "no transcript yet (the agent writes it once it "
+                      "starts)" if call["running"] else
+                      "the transcript of session %s is not there" % session})
+    elif not session:
+        steps.append({"t": None, "kind": "note", "text":
+                      "this agent (%s protocol) leaves no transcript: only "
+                      "its prompt and answer" % data.get("protocol", "plain")})
+    if found:
+        hidden = set()      # Claude Code's own StructuredOutput: the answer
+        with open(found, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if row.get("type") not in ("assistant", "user"):
+                    continue
+                msg = row.get("message") or {}
+                stamp = row.get("timestamp")
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue            # (the prompt itself: shown above)
+                for part in content:
+                    kind = part.get("type")
+                    if kind == "thinking" and part.get("thinking"):
+                        steps.append({"t": stamp, "kind": "thinking",
+                                      "text": part["thinking"][:cap]})
+                    elif kind == "text" and msg.get("role") == "assistant":
+                        steps.append({"t": stamp, "kind": "text",
+                                      "text": part.get("text", "")[:cap]})
+                    elif kind == "tool_use" and \
+                            part.get("name") == "StructuredOutput":
+                        hidden.add(part.get("id"))
+                    elif kind == "tool_result" and \
+                            part.get("tool_use_id") in hidden:
+                        continue
+                    elif kind == "tool_use":
+                        steps.append({"t": stamp, "kind": "tool", "text":
+                                      _tool_line(part.get("name", "?"),
+                                                 part.get("input"))[:cap]})
+                    elif kind == "tool_result":
+                        text = _result_text(part.get("content"))
+                        steps.append({
+                            "t": stamp, "kind": "error" if part.get(
+                                "is_error") else "result",
+                            "text": text[:cap] + (" ..." if len(text) > cap
+                                                  else "")})
+    if not call["running"]:
+        try:
+            with open(base + ".answer", encoding="utf-8") as handle:
+                answer = handle.read()
+            parsed = _json_object(answer.split("\n--- stderr ---\n")[0])
+            if parsed and "structured_output" in parsed:
+                parsed = parsed["structured_output"]
+            steps.append({"t": call["ended"], "kind": "answer", "text":
+                          json.dumps(parsed, indent=1) if parsed
+                          else answer[-cap:]})
+        except OSError:
+            pass
+    return {"call": call, "steps": steps}

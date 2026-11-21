@@ -384,6 +384,17 @@ the triage cache, discussions
 .RI ( discussion.json ),
 agent prompts and answers, the locks.
 .TP
+.I .git/diaspora/logs/
+Each agent call: its prompt, its answer, and a record of it
+.RI ( *.running
+while it works, with its pid and Claude Code session id, which names
+its transcript under
+.IR ~/.claude/projects ;
+.I *.call
+afterwards).
+The page's Agent button lists them, shows the transcripts (live while
+a call works) and can kill a call.
+.TP
 .I ~/.cache/diaspora/<repo>\-<hash>/
 The workspace
 .RI ( src ", " build )

@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1367,6 +1368,117 @@ class MergeDiscussTests(World):
         self.assertEqual(self.ledger()[self.p1]["verdict"], "applied")
 
 
+class AgentCallTests(World):
+    """Each agent call leaves a record: what it is about, its transcript, Kill."""
+
+    def setUp(self):
+        super().setUp()
+        self.use_fake_agent()
+        os.environ.pop("FAKE_SLEEP", None)
+        self.logs = os.path.join(self.ours, ".git", "diaspora", "logs")
+
+    def agent(self, conf_text=None):
+        from diaspora.agent import Agent
+        if conf_text:
+            self.local_conf(conf_text)
+        conf = Config.load(Repo(self.ours))
+        return Agent(conf.agent, os.path.join(self.logs, "discuss"))
+
+    def test_a_port_leaves_its_record(self):
+        from diaspora import agent as A
+        self.run_cli("import", "--pick", self.p4[:10], "--yes", code=0)
+        calls = A.recent_calls(self.logs)
+        port = next(c for c in calls if c["mode"] == "port")
+        self.assertEqual(port["about"],
+                         "porting up@%s Fix overflow in b" % self.p4[:10])
+        self.assertEqual((port["sha"], port["status"], port["running"]),
+                         (self.p4, "done", False))
+        self.assertEqual(A.running_calls(self.logs), [])
+        got = A.transcript(self.logs, port["id"])
+        kinds = [s["kind"] for s in got["steps"]]
+        self.assertEqual(kinds, ["prompt", "note", "answer"])
+        self.assertIn("leaves no transcript", got["steps"][1]["text"])
+        self.assertIn('"status": "ported"', got["steps"][2]["text"])
+        with self.assertRaises(ValueError):
+            A.transcript(self.logs, "../../../etc/passwd")
+
+    def test_kill(self):
+        import threading
+        from diaspora import agent as A
+        os.environ["FAKE_SLEEP"] = "30"
+        agent, got = self.agent(), {}
+        start = time.time()
+        thread = threading.Thread(target=lambda: got.update(answer=agent.ask(
+            "discuss", "hello", {}, self.ours, about="discussing it",
+            sha=self.p1)))
+        thread.start()
+        for _ in range(100):
+            running = A.running_calls(self.logs)
+            if running:
+                break
+            time.sleep(0.05)
+        self.assertEqual([(c["mode"], c["about"], c["sha"]) for c in running],
+                         [("discuss", "discussing it", self.p1)])
+        self.assertTrue(A.kill(self.logs, running[0]["id"]))
+        thread.join(10)
+        self.assertLess(time.time() - start, 10)
+        self.assertIsNone(got["answer"])
+        self.assertEqual(agent.last_error, "stopped by you (Kill)")
+        self.assertEqual(A.running_calls(self.logs), [])
+        done = A.recent_calls(self.logs)[0]
+        self.assertEqual((done["status"], done["killed"]),
+                         ("stopped by you", True))
+        self.assertFalse(A.kill(self.logs, done["id"]))
+
+    def test_claude_gets_a_session_and_its_transcript_is_read(self):
+        from diaspora import agent as A
+        bin_dir = os.path.join(self.tmp, "bin")
+        os.mkdir(bin_dir)
+        home = os.path.join(self.tmp, "claude-home")
+        os.environ["CLAUDE_CONFIG_DIR"] = home
+        self.addCleanup(os.environ.pop, "CLAUDE_CONFIG_DIR", None)
+        # a stand-in `claude`: writes a transcript as Claude Code does
+        stub = os.path.join(bin_dir, "claude")
+        with open(stub, "w") as handle:
+            handle.write("""#!%s
+import json, os, sys
+sid = sys.argv[sys.argv.index("--session-id") + 1]
+d = os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "projects", "-x")
+os.makedirs(d, exist_ok=True)
+use = {"type": "tool_use", "id": "t1", "name": "Bash",
+       "input": {"command": "git show abc", "description": "Show it"}}
+rows = [
+ {"type": "user", "message": {"role": "user", "content": "the prompt"}},
+ {"type": "assistant", "timestamp": "2026-11-21T10:00:01Z",
+  "message": {"role": "assistant", "content": [
+   {"type": "thinking", "thinking": "Let me look."}, use]}},
+ {"type": "api-request-blob", "message": {"role": "assistant",
+                                           "content": [use]}},
+ {"type": "user", "timestamp": "2026-11-21T10:00:02Z",
+  "message": {"role": "user", "content": [
+   {"type": "tool_result", "tool_use_id": "t1", "content": "diff ..."}]}},
+ {"type": "assistant", "timestamp": "2026-11-21T10:00:03Z",
+  "message": {"role": "assistant", "content": [
+   {"type": "text", "text": "Done."}]}}]
+with open(os.path.join(d, sid + ".jsonl"), "w") as f:
+    f.write("\\n".join(json.dumps(r) for r in rows) + "\\n")
+print(json.dumps({"type": "result", "structured_output": {"reply": "ok"},
+                  "total_cost_usd": 0.01}))
+""" % sys.executable)
+        os.chmod(stub, 0o755)
+        agent = self.agent("[agent]\n\tcommand = %s\n" % stub)
+        self.assertEqual(agent.ask("discuss", "hi", {}, self.ours,
+                                   about="discussing it"), {"reply": "ok"})
+        call = A.recent_calls(self.logs)[0]
+        self.assertTrue(call["transcript"])
+        steps = A.transcript(self.logs, call["id"])["steps"]
+        self.assertEqual([(s["kind"], s["text"]) for s in steps], [
+            ("prompt", "hi"), ("thinking", "Let me look."),
+            ("tool", "Bash: Show it\n$ git show abc"),
+            ("result", "diff ..."), ("text", "Done."),
+            ("answer", '{\n "reply": "ok"\n}')])
+
+
 class GuiTests(World):
     """The browser page's server, driven over HTTP as the page drives it."""
 
@@ -1471,6 +1583,25 @@ class GuiTests(World):
         code, out = self.call("/api/discuss", {"commit": self.p1,
                                                "clear": True})
         self.assertEqual(out["thread"], [])
+
+    def test_agent_calls(self):
+        self.use_fake_agent()
+        self.app.args.no_agent = False
+        code, out = self.call("/api/discuss", {"commit": self.p1,
+                                               "text": "Hm?", "ask": True})
+        self.assertEqual(code, 200, out)
+        calls = self.call("/api/calls")[1]["calls"]
+        self.assertEqual(calls[0]["mode"], "discuss")
+        self.assertIn("Fix crash in a", calls[0]["about"])
+        code, out = self.call("/api/transcript?call=" + calls[0]["id"])
+        self.assertEqual(code, 200, out)
+        self.assertEqual(out["steps"][0]["kind"], "prompt")
+        self.assertEqual(self.call("/api/state")[1]["agent_calls"], [])
+        code, out = self.call("/api/kill", {"call": calls[0]["id"]})
+        self.assertEqual(code, 400)
+        self.assertIn("not running", out["error"])
+        code, out = self.call("/api/transcript?call=../x")
+        self.assertEqual(code, 400)
 
     def test_auto_import(self):
         code, plan = self.call("/api/plan")

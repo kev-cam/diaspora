@@ -235,7 +235,13 @@ def triage(repo, conf, peer, target, commits, agent=None, say=None,
                 branch=peer.branch, divergence=divergence,
                 kinds=" ".join(KINDS),
                 commits="\n".join(_describe(c) for c in batch))
-            return agent.ask("triage", prompt, SCHEMA, cwd=repo.top)
+            return agent.ask(
+                "triage", prompt, SCHEMA, cwd=repo.top,
+                about="triage of " + (
+                    "%s@%s %s" % (peer.name, batch[0].short,
+                                  batch[0].subject) if len(batch) == 1
+                    else "%d commits from %s" % (len(batch), peer.name)),
+                sha=batch[0].sha if len(batch) == 1 else "")
 
         if batches and say:
             say("triage: asking the agent about %d commit%s from %s ..." % (

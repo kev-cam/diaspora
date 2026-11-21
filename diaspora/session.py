@@ -667,7 +667,11 @@ class Session:
             partial=" | partial" if merge else "",
             meta="diaspora.conf, %s, %s" % (self.conf.ledger, self.conf.log))
         self.ui.step("agent: %s ..." % ("merging" if merge else "porting"))
-        answer = self.agent.ask("port", prompt, PORT_SCHEMA, cwd=self.ws.path)
+        answer = self.agent.ask(
+            "port", prompt, PORT_SCHEMA, cwd=self.ws.path,
+            about="%s %s@%s %s" % ("merging" if merge else "porting",
+                                   item["peer"], item["sha"][:10],
+                                   item["subject"]), sha=item["sha"])
         if not answer:
             return "failed", self.agent.last_error or "no answer"
         summary = _brief(answer.get("summary"))
@@ -788,7 +792,11 @@ class Session:
         # say) are not part of the repair
         built = set(self.ws.git("diff", "--name-only").splitlines())
         self.ui.step("agent: looking at the %s failure ..." % level)
-        answer = self.agent.ask("fix", prompt, FIX_SCHEMA, cwd=self.ws.path)
+        answer = self.agent.ask(
+            "fix", prompt, FIX_SCHEMA, cwd=self.ws.path,
+            about="repairing %s@%s %s after %s failed" % (
+                item["peer"], item["sha"][:10], item["subject"], level),
+            sha=item["sha"])
         if not answer:
             why = self.agent.last_error or "no answer"
             self.ui.step("agent: %s" % why)

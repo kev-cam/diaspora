@@ -331,8 +331,11 @@ For porting the agent may edit files and run git, but not commit, push or
 switch branches; diaspora commits and runs the tests itself. If you want
 the agent to build and run tests while porting, widen `port-args`.
 
-Prompts and answers are kept under `.git/diaspora/logs/`, and the cost of a
-run is printed at its end.
+Prompts and answers are kept under `.git/diaspora/logs/`, with a record of
+each call (`*.running` while it works: its pid, Claude Code session and
+what it is about; `*.call` after), and the cost of a run is printed at its
+end. The page's **Agent** button shows them, with live transcripts and a
+Kill.
 
 Any other program can be the agent. It is run as `<command> triage|port|fix`
 in the directory to work in, gets the prompt on standard input and the
@@ -652,6 +655,20 @@ promote** copies it to the target, **Drop the run** throws it away
 run that stopped for a conflict has Continue and Skip, as on the command
 line. The page and the command line share the run: either can finish
 what the other started.
+
+**Agent** (at the bottom; "Agent · 1 working" while it works) lists the
+agent's calls, triage, porting, repairs and discussions, the ones at work
+first, from whichever diaspora made them (the page, the command line,
+cron). Each has a **Transcript**: the prompt diaspora gave it, then, for
+Claude Code, each step as it happens (its thinking, every command with
+its output, its answer), following live while it works. **Kill** stops a
+call and whatever it started; diaspora carries on as if the agent had
+failed: a port or repair counts as failed (the commit is left out and
+offered again), a discussion gets no answer. The Discuss dialog and the
+run panel link to the transcript of the call they are waiting on.
+(diaspora names each Claude Code session, `--session-id`, so it knows
+which transcript under `~/.claude/projects` is whose; another agent
+command leaves just its prompt and answer.)
 
 The address carries a random token, and requests must name this machine
 as their host, so neither other users of the machine nor other web pages

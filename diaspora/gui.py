@@ -30,6 +30,7 @@ import types
 import urllib.parse
 import webbrowser
 
+from . import agent as A
 from . import discuss as D
 from . import ledger as L
 from . import plan as P
@@ -395,7 +396,25 @@ class App:
             "busy": self.busy(), "log": lines, "log_count": count,
             "agent_cost": round(self.agent_cost, 2),
             "repos": self.repos(),
+            "agent_calls": A.running_calls(self.logs()),
         }
+
+    # -- the agent's calls: what it is doing, its transcript, Kill -------------
+    def logs(self):
+        return os.path.join(self.repo.state, "logs")
+
+    def calls(self):
+        return {"calls": A.recent_calls(self.logs())}
+
+    def transcript(self, call_id):
+        try:
+            return A.transcript(self.logs(), call_id)
+        except ValueError as exc:
+            raise DiasporaError(str(exc))
+
+    def kill(self, call_id):
+        if not A.kill(self.logs(), call_id):
+            raise DiasporaError("that agent call is not running")
 
     def _test_log(self, item):
         """The test log a failed item's note names, if it is one of ours."""
@@ -667,6 +686,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if url.path == "/api/runlog":
                 return self._json(200, self.app.run_log(
                     (query.get("commit") or [""])[0]))
+            if url.path == "/api/calls":
+                return self._json(200, self.app.calls())
+            if url.path == "/api/transcript":
+                return self._json(200, self.app.transcript(
+                    (query.get("call") or [""])[0]))
             if url.path == "/api/discuss":
                 return self._json(200, self.app.discussion(
                     (query.get("commit") or [""])[0]))
@@ -721,6 +745,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, app.discuss(
                     body.get("commit", ""), str(body.get("text") or ""),
                     bool(body.get("ask")), bool(body.get("clear"))))
+            elif url.path == "/api/kill":
+                app.kill(str(body.get("call") or ""))
             elif url.path == "/api/choose":
                 app.choose(body.get("commit", ""), body.get("choice", ""))
             elif url.path == "/api/run":
@@ -861,6 +887,25 @@ td.subj .disc { color: var(--accent); font-size: 12.5px; }
   background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
 #discdlg .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
 #discdlg .row .dim { flex: 1; font-size: 12.5px; }
+#discwait a, .run a.agentlink { color: var(--accent); cursor: pointer; text-decoration: underline; }
+#agentbtn.working { border-color: var(--accent); color: var(--accent); }
+#agentbody { padding: 6px 14px 12px; overflow: auto; max-height: calc(88vh - 56px); font-size: 13px; }
+#agentbody table { border-radius: 6px; }
+#agentbody td { padding: 4px 8px; font-size: 12.5px; }
+#agentbody .st-working { color: var(--accent); font-weight: 600; }
+#agentbody .step { margin: 6px 0; }
+#agentbody .step .t { color: var(--dim); font-size: 11px; font-family: var(--mono); margin-right: 6px; }
+#agentbody .step.tool { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; }
+#agentbody .step.tool::before { content: "▸ "; color: var(--accent); }
+#agentbody .step.thinking { color: var(--dim); font-style: italic; white-space: pre-wrap; }
+#agentbody .step.text, #agentbody .step.answer { white-space: pre-wrap; }
+#agentbody .step.answer { border: 1px solid var(--ok); border-radius: 6px; padding: 6px 8px;
+  font-family: var(--mono); font-size: 12px; }
+#agentbody .step pre { margin: 2px 0 0 1.2em; padding: 4px 8px; background: var(--bg);
+  border-radius: 4px; font-size: 11.5px; max-height: 14em; overflow: auto; white-space: pre-wrap; }
+#agentbody .step.error pre { color: var(--bad); }
+#agentbody .step.note { color: var(--dim); }
+#agentbody details summary { cursor: pointer; color: var(--dim); }
 .badge { display: inline-block; font-size: 11.5px; padding: 0 6px;
   border-radius: 9px; border: 1px solid var(--line); color: var(--dim);
   margin-left: 4px; white-space: nowrap; }
@@ -946,6 +991,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
 <footer>
   <div class="bar">
     <span class="status" id="status"></span>
+    <button id="agentbtn" data-tip="agentbtn">Agent</button>
     <button id="logbtn">Output</button>
     <button id="clear">Clear marks</button>
     <button id="apply" class="primary" data-tip="apply">Apply</button>
@@ -966,6 +1012,13 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
     <label><input type="checkbox" id="planreview"> also commits listed for review that the agent says to import</label>
   </div>
   <div id="plantext"></div>
+</dialog>
+<dialog id="agentdlg">
+  <div class="head"><span class="t" id="agentt">the agent</span>
+    <button id="agentback">All calls</button>
+    <button id="agentkill" class="danger" data-tip="kill">Kill</button>
+    <button id="agentclose">Close</button></div>
+  <div id="agentbody"></div>
 </dialog>
 <dialog id="discdlg">
   <div class="head"><span class="t" id="disct"></span>
@@ -1147,6 +1200,12 @@ function help(what, el) {
       follows the discussion, looking the import over even when it applies
       cleanly. The discussion is kept, and given to the agent whenever this
       commit is imported.</p>`,
+    agentbtn: `<p>What the agent is doing: its calls (triage, porting, repairs,
+      discussions), the ones at work first. Each has its transcript, live
+      while it works, and one at work can be killed.</p>`,
+    kill: `<p>Stops this agent call and whatever it started. diaspora carries
+      on as if the agent had failed: a port or repair counts as failed (the
+      commit is left out and offered again), a discussion gets no answer.</p>`,
     ask: `<p>The agent reads the commit, our code and the discussion, and
       answers your last message: how it would bring the commit in. It changes
       nothing. This takes as long as the agent does (a minute or two).</p>`,
@@ -1194,7 +1253,8 @@ function help(what, el) {
   }[what];
   const wait = what === "apply" && S.run ?
     `<p><b>Finish the run above first</b> (promote it or drop it).</p>` : "";
-  const own = ["apply", "promote", "abort", "choice", "ask", "discussmark", "forget"].includes(what);
+  const own = ["apply", "promote", "abort", "choice", "ask", "discussmark", "forget",
+               "agentbtn", "kill"].includes(what);
   return tip ? wait + tip + (own ? "" : later) : "";
 }
 let tipFor = null, tipTimer = 0;
@@ -1332,6 +1392,9 @@ function renderRun() {
     <div class="items">${R.items.map(i => `<div class="item"><span class="st-${esc(i.state)}">${
       esc((word[i.state] || i.state).padEnd(10))}</span> ${esc(i.sha.slice(0, 10))} ${esc(i.subject)}${
       i.how === "merge" ? ` <span class="how">merge</span>` : ""}${
+      (S.agent_calls || []).filter(a => a.sha === i.sha).map(a => ` <a class="agentlink" data-transcript="${
+        esc(a.id)}">agent ${esc(a.mode === "fix" ? "repairing" : a.mode === "port" ? "porting" : a.mode)} ${
+        since(a.started)}: transcript</a>`).join("")}${
       i.note ? ` <span class="dim">— ${esc(i.note.replace(/ \(log: [^)]*\)/, ""))}</span>` : ""}${choice(i)}</div>`).join("")}</div>
     <div class="actions">${acts}</div>`);
 }
@@ -1386,7 +1449,7 @@ function renderAll() {
   if (sel.options.length !== S.peers.length + 1)
     sel.innerHTML = '<option value="">all</option>' +
       S.peers.map(p => `<option>${esc(p.name)}</option>`).join("");
-  renderRun(); renderRows();
+  renderRun(); renderRows(); renderAgent();
   const j = S.job;
   let st = j ? (j.done ? `${j.name}: ${j.error ? "failed — " + j.error : "done"}` :
     `${j.name} … ${Math.round(Date.now() / 1000 - j.started)}s`) : "";
@@ -1458,6 +1521,8 @@ document.addEventListener("click", ev => {
     return act("/api/mark", {commits: [c.commit], mark, why});
   }
   if (b.dataset.runlog) return showRunLog(b.dataset.runlog);
+  if (b.dataset.transcript) return showTranscript(b.dataset.transcript);
+  if (b.dataset.kill) return killCall(b.dataset.kill);
   if (b.dataset.run) {
     const a = b.dataset.run;
     if (a === "abort" && !confirm("Drop the whole run? Imports that passed are thrown away.")) return;
@@ -1502,7 +1567,7 @@ function renderDiscuss(waiting) {
     `<div class="msg ${esc(m.who)}"><div class="who">${esc(m.who)} · ${esc(m.date)}</div>${esc(m.text)}</div>`).join("")
     : `<p class="dim">Nothing said yet. Say how this commit should be brought in;
        the agent can answer with how it would do it.</p>`) +
-    (waiting ? '<p class="dim">the agent is reading the commit and our code …</p>' : "");
+    (waiting ? '<p class="dim" id="discwait">the agent is reading the commit and our code …</p>' : "");
   $("discthread").scrollTop = 1e9;
   const busy = !!waiting || !!(S && S.busy);
   $("discask").disabled = busy;
@@ -1510,6 +1575,13 @@ function renderDiscuss(waiting) {
   $("discforget").disabled = busy || !d.thread.length;
   $("discmark").textContent = d.mark === "discuss" ? "Unmark" : "Import as discussed";
   $("discstate").textContent = d.mark === "discuss" ? "marked: Apply imports it as discussed" : "";
+}
+function discWait() {
+  const w = $("discwait"); if (!w || !disc || !S) return;
+  const c = (S.agent_calls || []).find(x => x.mode === "discuss" && x.sha === disc.commit);
+  w.innerHTML = c ? `the agent is reading the commit and our code … ${since(c.started)} ·
+    <a data-transcript="${esc(c.id)}">see the transcript</a> ·
+    <a data-kill="${esc(c.id)}">kill</a>` : "the agent is reading the commit and our code …";
 }
 async function discSay(ask) {
   const text = $("disctext").value.trim();
@@ -1543,6 +1615,97 @@ $("discforget").onclick = async () => {
   renderDiscuss(); refresh();
 };
 $("discclose").onclick = () => $("discdlg").close();
+
+// the agent's calls: list, live transcript, kill
+let agentView = null;               // null: the list; else a call id
+function since(t) {
+  if (!t) return "";
+  const s = Math.max(0, Math.round(Date.now() / 1000 - t));
+  return s < 60 ? s + "s" : Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+}
+function took(c) {
+  if (!c.started) return "";
+  if (c.running) return since(c.started);
+  const s = Math.round((c.ended || c.started) - c.started);
+  return s < 60 ? s + "s" : Math.floor(s / 60) + "m" + String(s % 60).padStart(2, "0") + "s";
+}
+function renderAgent() {
+  const n = (S.agent_calls || []).length, b = $("agentbtn");
+  b.textContent = n ? `Agent · ${n} working` : "Agent";
+  b.classList.toggle("working", !!n);
+  discWait();
+  if ($("agentdlg").open && !agentTimer) agentTick();
+}
+let agentTimer = 0;
+async function agentTick() {
+  agentTimer = 1;
+  try { agentView ? await loadTranscript() : await loadCalls(); }
+  finally { agentTimer = 0; }
+}
+async function showAgent() {
+  agentView = null;
+  if (!$("agentdlg").open) $("agentdlg").showModal();
+  $("agentbody").innerHTML = '<p class="dim">loading …</p>';
+  await agentTick();
+}
+async function loadCalls() {
+  $("agentt").textContent = "the agent: its calls";
+  $("agentback").hidden = $("agentkill").hidden = true;
+  let r;
+  try { r = await api("/api/calls"); } catch (e) {
+    $("agentbody").innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  if (agentView) return;
+  $("agentbody").innerHTML = r.calls.length ? `<table>${r.calls.map(c => `<tr>
+    <td class="st-${c.running ? "working" : ""}">${esc(c.status)}</td>
+    <td>${esc(c.mode)}</td><td>${esc(c.about)}</td>
+    <td class="dim">${c.started ? new Date(c.started * 1000).toLocaleTimeString() : ""}</td>
+    <td class="dim">${took(c)}</td>
+    <td><button data-transcript="${esc(c.id)}">Transcript</button>
+      ${c.running ? `<button class="danger" data-kill="${esc(c.id)}">Kill</button>` : ""}</td></tr>`).join("")}</table>`
+    : '<p class="dim">No agent calls yet.</p>';
+}
+async function showTranscript(id) {
+  agentView = id;
+  if (!$("agentdlg").open) $("agentdlg").showModal();
+  $("agentbody").innerHTML = '<p class="dim">loading …</p>';
+  await loadTranscript(true);
+}
+async function loadTranscript(first) {
+  const id = agentView, body = $("agentbody");
+  let r;
+  try { r = await api(`/api/transcript?call=${encodeURIComponent(id)}`); }
+  catch (e) { body.innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
+  if (agentView !== id) return;
+  const c = r.call;
+  $("agentt").textContent = `${c.about || c.mode} · ${c.status}${c.running ? " " + took(c) : ", took " + took(c)}`;
+  $("agentback").hidden = false;
+  $("agentkill").hidden = !c.running;
+  $("agentkill").dataset.id = id;
+  const stick = first || body.scrollTop + body.clientHeight >= body.scrollHeight - 8;
+  const open = new Set([...body.querySelectorAll("details[open]")].map(d => d.dataset.n));
+  // (diaspora's times are epoch seconds; Claude Code's are ISO, in UTC)
+  const t = s => s ? `<span class="t">${esc(new Date(typeof s === "number" ? s * 1000 : s)
+    .toLocaleTimeString())}</span>` : "";
+  body.innerHTML = r.steps.map((s, n) => {
+    if (s.kind === "prompt") return `<div class="step"><details data-n="${n}" ${open.has(String(n)) ? "open" : ""}>
+      <summary>${t(s.t)}the prompt diaspora gave it</summary><pre>${esc(s.text)}</pre></details></div>`;
+    if (s.kind === "result" || s.kind === "error") return `<div class="step ${s.kind}">${
+      s.text.length > 300 ? `<details data-n="${n}" ${open.has(String(n)) ? "open" : ""}><summary>${
+        s.kind === "error" ? "error" : "output"} (${s.text.length} characters)</summary><pre>${esc(s.text)}</pre></details>`
+      : `<pre>${esc(s.text || "(nothing)")}</pre>`}</div>`;
+    return `<div class="step ${s.kind}">${t(s.t)}${esc(s.text)}</div>`;
+  }).join("") + (c.running ? '<p class="dim">working … (follows live)</p>' : "");
+  if (stick) body.scrollTop = body.scrollHeight;
+}
+async function killCall(id) {
+  if (!confirm("Kill this agent call? What it was doing counts as failed.")) return;
+  try { await api("/api/kill", {call: id}); } catch (e) { alert(e.message); }
+  refresh();
+}
+$("agentbtn").onclick = showAgent;
+$("agentback").onclick = showAgent;
+$("agentkill").onclick = () => killCall($("agentkill").dataset.id);
+$("agentclose").onclick = () => { $("agentdlg").close(); agentView = null; };
 
 async function showTests() {
   shown = null;

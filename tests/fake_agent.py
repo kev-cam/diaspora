@@ -11,16 +11,19 @@
           as the agent found them, go to $FAKE_PROMPT_LOG too
   fix     runs the shell command in $FAKE_FIX and reports "fixed"
 
-The mode goes to $FAKE_AGENT_LOG and the prompt to $FAKE_PROMPT_LOG.
+The mode goes to $FAKE_AGENT_LOG and the prompt to $FAKE_PROMPT_LOG;
+$FAKE_SLEEP seconds pass first (something to kill).
 """
 import json
 import os
 import re
 import subprocess
 import sys
+import time
 
 mode = sys.argv[1]
 prompt = sys.stdin.read()
+time.sleep(float(os.environ.get("FAKE_SLEEP") or 0))
 with open(os.environ.get("FAKE_AGENT_LOG", os.devnull), "a") as log:
     log.write(mode + "\n")
 with open(os.environ.get("FAKE_PROMPT_LOG", os.devnull), "a") as log:

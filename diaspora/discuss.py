@@ -130,7 +130,9 @@ def reply(repo, conf, agent, peer, sha, target, commit=None):
         message=(one.subject + "\n\n" + one.body).strip(), triage=triage,
         history=history, thread=as_text(thread))
     agent.log_dir = repo.state_dir("logs", "discuss")
-    answer = agent.ask("discuss", prompt, SCHEMA, cwd=repo.top)
+    answer = agent.ask("discuss", prompt, SCHEMA, cwd=repo.top,
+                       about="discussing %s@%s %s" % (peer.name, sha[:10],
+                                                      one.subject), sha=sha)
     if not answer or not str(answer.get("reply", "")).strip():
         raise RuntimeError("no answer from the agent (%s)" % (
             agent.last_error or "empty reply"))
