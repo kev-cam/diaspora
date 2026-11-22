@@ -33,7 +33,9 @@ import webbrowser
 from . import agent as A
 from . import discuss as D
 from . import ledger as L
+from . import needs as NE
 from . import plan as P
+from . import scan, triage
 from . import tried as T
 from .config import KINDS, LOCAL_NAME, Config
 from .gitutil import DiasporaError, Repo
@@ -99,6 +101,7 @@ class App:
         self.reading = 0            # commits the agent is reading
         self.notes = {}             # sha -> why (for reject and defer)
         self.agent_cost = 0.0
+        self.extra = {}             # sha -> (Commit, for sha): Bring both in
         self.fetch = not getattr(args, "no_fetch", False)
 
     # -- which repository ----------------------------------------------------------
@@ -225,11 +228,61 @@ class App:
         for peer, commits, dropped in found:
             self.cli.summarize(self.ui, peer, commits, dropped, "import")
         self.commits = [c for _p, commits, _d in found for c in commits]
+        self._keep_extra()
         self.scanned = time.time()
         shas = {c.sha for c in self.commits}
         self.marks = {s: m for s, m in self.marks.items() if s in shas}
         self.agent_cost += agent.cost
         return "scanned"
+
+    def _keep_extra(self):
+        """Put the commits brought in for another (Bring both in) back in
+        the list, before the one that builds on them, while marked."""
+        listed = {c.sha for c in self.commits}
+        for sha, (commit, for_sha) in list(self.extra.items()):
+            if sha in listed or self.marks.get(sha) not in IMPORTS or \
+                    for_sha not in listed:
+                del self.extra[sha]
+                continue
+            at = next(n for n, c in enumerate(self.commits)
+                      if c.sha == for_sha)
+            self.commits.insert(at, commit)
+            listed.add(sha)
+
+    def bring(self, sha):
+        """Bring both in: mark what `sha` was found to build on for import,
+        together with it (the next Import takes them in peer order)."""
+        if self.busy():
+            raise DiasporaError("busy: %s is still running" % self.job["name"])
+        commit = next((c for c in self.commits if c.sha == sha), None)
+        if commit is None:
+            raise DiasporaError("%s is not in the list" % sha[:10])
+        needs = NE.Store(self.repo).get(sha)
+        if not needs:
+            raise DiasporaError("nothing is known that %s builds on" % sha[:10])
+        conf = self.conf()
+        log = T.Log.at(self.repo, self.target(conf), conf.log)
+
+        def mark(c):
+            if self.marks.get(c.sha) not in IMPORTS:
+                self.marks[c.sha] = "retry" if c.status == L.FAILED or \
+                    log.about(c.sha) else "accept"
+                self.notes.pop(c.sha, None)
+
+        for need in needs:
+            dep = next((c for c in self.commits if c.sha == need["sha"]), None)
+            if dep is None:
+                dep = scan.one(self.repo, need["sha"])
+                dep.peer = commit.peer
+                dep.kind, dep.confidence = triage.classify(dep)
+                dep.disposition = "review"
+                dep.why = "brought in with %s, which builds on it (%s)" % (
+                    commit.short, need["verdict"])
+                self.extra[dep.sha] = (dep, sha)
+                at = self.commits.index(commit)
+                self.commits.insert(at, dep)
+            mark(dep)
+        mark(commit)
 
     def do_apply(self):
         conf = self.conf()
@@ -256,6 +309,8 @@ class App:
                               interactive=False, assume_yes=False)
             status = session.start("import", target, selected, entries,
                                    how=how)
+            self.cli.notify_session(self.repo, conf, self.ui, agent, session,
+                                    status)
         else:
             record(self.repo, conf, self.ui, agent, target, entries)
             status = "recorded"
@@ -304,10 +359,15 @@ class App:
         if not lock.take():
             raise DiasporaError("`diaspora auto` is running already (pid %s, "
                                 "from cron?)" % (lock.holder or "?"))
+        before = self.repo.rev(target)
         try:
             status, done = P.carry_out(self.repo, conf, self.ui, agent, plan,
                                        verbose=self.args.verbose,
                                        on_stage=on_stage)
+            self.cli.notify_plan(self.repo, {
+                "plan": plan, "status": status, "conf": conf,
+                "target": target, "before": before, "agent": agent},
+                self.ui.warn)
         finally:
             lock.release()
             self.agent_cost += agent.cost
@@ -331,6 +391,10 @@ class App:
             out = session.skip()
         else:
             raise DiasporaError("unknown action %r" % action)
+        if action in ("continue", "skip"):
+            self.agent_cost += session.agent.cost
+            self.cli.notify_session(self.repo, session.conf, self.ui,
+                                    session.agent, session, out)
         self.do_scan(fetch=False)
         return out
 
@@ -347,12 +411,15 @@ class App:
         target = self.target(conf)
         log = T.Log.at(self.repo, target, conf.log)
         disc = D.Discussion(self.repo)
+        needs = NE.Store(self.repo)
         commits = []
         for commit in self.commits:
             item = commit.as_dict()
             item["short"] = commit.short
             item["tried"] = log.about(commit.sha)
             item["discussion"] = disc.thread(commit.sha)
+            item["needs"] = needs.get(commit.sha)
+            item["brought"] = commit.sha in self.extra
             item["mark"] = self.marks.get(commit.sha)
             item["why_mark"] = self.notes.get(commit.sha, "")
             commits.append(item)
@@ -368,7 +435,7 @@ class App:
             for i in data["items"]:
                 item = {k: i.get(k) for k in (
                     "peer", "sha", "subject", "state", "note", "mode",
-                    "how")}
+                    "how", "needs")}
                 if i["state"] == "failed":
                     item["choice"] = choices.get(i["sha"], "failed")
                     item["can_include"] = bool(
@@ -404,7 +471,13 @@ class App:
         return os.path.join(self.repo.state, "logs")
 
     def calls(self):
-        return {"calls": A.recent_calls(self.logs())}
+        cost, count = A.spent(self.logs())
+        limit = getattr(self.args, "max_cost", None)
+        if limit is None:
+            limit = self.conf().agent.max_cost
+        return {"calls": A.recent_calls(self.logs()),
+                "today": {"cost": round(cost, 2), "calls": count},
+                "limit": limit}
 
     def transcript(self, call_id):
         try:
@@ -745,6 +818,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self._json(200, app.discuss(
                     body.get("commit", ""), str(body.get("text") or ""),
                     bool(body.get("ask")), bool(body.get("clear"))))
+            elif url.path == "/api/bring":
+                app.bring(str(body.get("commit") or ""))
             elif url.path == "/api/kill":
                 app.kill(str(body.get("call") or ""))
             elif url.path == "/api/choose":
@@ -876,6 +951,11 @@ td.acts button.on.merge { background: var(--merge); color: var(--on-ink); border
 td.acts button.on.discuss { background: var(--accent); color: var(--on-ink); border-color: var(--accent); }
 td.acts button.discuss.has:not(.on) { border-color: var(--accent); color: var(--accent); }
 td.subj .disc { color: var(--accent); font-size: 12.5px; }
+.needs { color: var(--warn); font-size: 12.5px; }
+.needs code { font-family: var(--mono); }
+.needs button { font-size: 12px; padding: 1px 8px; margin-left: 4px; }
+.item .needs { margin: 2px 0 0 11ch; }
+#agentbody .sum { margin: 0 0 8px; }
 .run .how { font-family: system-ui, sans-serif; font-size: 11.5px; color: var(--merge); }
 #discdlg .thread { padding: 6px 14px; overflow: auto; max-height: calc(88vh - 260px); }
 #discdlg .msg { margin: 8px 0; padding: 8px 10px; border-radius: 8px;
@@ -1203,6 +1283,10 @@ function help(what, el) {
     agentbtn: `<p>What the agent is doing: its calls (triage, porting, repairs,
       discussions), the ones at work first. Each has its transcript, live
       while it works, and one at work can be killed.</p>`,
+    bring: `<p>Marks the commits this one builds on for import together
+      with it, older first, even one that was rejected or deferred: its
+      import then replaces that verdict. Nothing happens until you press
+      <b>Import</b> (once the run on show is promoted or dropped).</p>`,
     kill: `<p>Stops this agent call and whatever it started. diaspora carries
       on as if the agent had failed: a port or repair counts as failed (the
       commit is left out and offered again), a discussion gets no answer.</p>`,
@@ -1293,6 +1377,13 @@ function setHTML(el, html) {
   el.innerHTML = html;
 }
 
+function needsLine(sha, needs, off) {
+  if (!needs || !needs.length) return "";
+  return `<div class="needs">builds on ${needs.map(n => `<code>${esc(n.sha.slice(0, 10))}</code> “${
+    esc(n.subject.slice(0, 60))}” (${esc(n.verdict)})`).join(", ")}
+    <button data-bring="${esc(sha)}" data-tip="bring" ${off ? "disabled" : ""}>Bring both in</button></div>`;
+}
+
 function renderRows() {
   const all = $("showall").checked, peer = $("peer").value;
   // marking goes on while a scan fills the list; not while a run works
@@ -1328,6 +1419,7 @@ function renderRows() {
       <td class="subj">${esc(c.subject)} ${label(c)}${overlap(c)}
         ${agent ? `<div class="note">${agent}</div>` : ""}
         ${t ? `<div class="tried">${esc(t)}</div>` : ""}
+        ${needsLine(c.commit, c.needs, busy)}
         ${c.why_mark ? `<div class="note">why: ${esc(c.why_mark)}</div>` : ""}
         ${has ? `<div class="disc">discussed (${c.discussion.length}): ${
           esc(c.discussion[c.discussion.length - 1].who)}: ${
@@ -1395,7 +1487,8 @@ function renderRun() {
       (S.agent_calls || []).filter(a => a.sha === i.sha).map(a => ` <a class="agentlink" data-transcript="${
         esc(a.id)}">agent ${esc(a.mode === "fix" ? "repairing" : a.mode === "port" ? "porting" : a.mode)} ${
         since(a.started)}: transcript</a>`).join("")}${
-      i.note ? ` <span class="dim">— ${esc(i.note.replace(/ \(log: [^)]*\)/, ""))}</span>` : ""}${choice(i)}</div>`).join("")}</div>
+      i.note ? ` <span class="dim">— ${esc(i.note.replace(/ \(log: [^)]*\)/, "").replace(/; builds on .*/, ""))}</span>` : ""}${
+      i.state === "failed" ? needsLine(i.sha, i.needs, S.busy) : ""}${choice(i)}</div>`).join("")}</div>
     <div class="actions">${acts}</div>`);
 }
 
@@ -1523,6 +1616,7 @@ document.addEventListener("click", ev => {
   if (b.dataset.runlog) return showRunLog(b.dataset.runlog);
   if (b.dataset.transcript) return showTranscript(b.dataset.transcript);
   if (b.dataset.kill) return killCall(b.dataset.kill);
+  if (b.dataset.bring) return act("/api/bring", {commit: b.dataset.bring});
   if (b.dataset.run) {
     const a = b.dataset.run;
     if (a === "abort" && !confirm("Drop the whole run? Imports that passed are thrown away.")) return;
@@ -1655,14 +1749,18 @@ async function loadCalls() {
   try { r = await api("/api/calls"); } catch (e) {
     $("agentbody").innerHTML = `<p class="err">${esc(e.message)}</p>`; return; }
   if (agentView) return;
-  $("agentbody").innerHTML = r.calls.length ? `<table>${r.calls.map(c => `<tr>
+  const usd = v => "$" + Number(v).toFixed(2);
+  const sum = `<p class="sum dim">Today: ${r.today.calls} call${r.today.calls === 1 ? "" : "s"}, ${
+    usd(r.today.cost)}${r.limit != null ? ` · limit ${usd(r.limit)} per run` : " · no cost limit"}</p>`;
+  $("agentbody").innerHTML = sum + (r.calls.length ? `<table>${r.calls.map(c => `<tr>
     <td class="st-${c.running ? "working" : ""}">${esc(c.status)}</td>
     <td>${esc(c.mode)}</td><td>${esc(c.about)}</td>
     <td class="dim">${c.started ? new Date(c.started * 1000).toLocaleTimeString() : ""}</td>
     <td class="dim">${took(c)}</td>
+    <td class="dim">${c.cost != null ? usd(c.cost) : ""}</td>
     <td><button data-transcript="${esc(c.id)}">Transcript</button>
       ${c.running ? `<button class="danger" data-kill="${esc(c.id)}">Kill</button>` : ""}</td></tr>`).join("")}</table>`
-    : '<p class="dim">No agent calls yet.</p>';
+    : '<p class="dim">No agent calls yet.</p>');
 }
 async function showTranscript(id) {
   agentView = id;

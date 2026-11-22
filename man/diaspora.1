@@ -180,6 +180,36 @@ commits (0: no limit; default 50).
 .TP
 .BR \-v ", " \-\-verbose
 Show test and agent output as it runs.
+.TP
+.BI \-\-max\-cost " dollars"
+Stop calling the agent once its calls cost this much (default: the
+.B max\-cost
+of
+.B [agent]
+in
+.IR diaspora.conf ,
+else no limit).
+Commits that need the agent (a conflict, code rewritten here, a
+discussion) are then left out as
+.IR "left for later" ,
+offered again next time, and not entered in
+.IR diaspora.log ;
+a failing test is not repaired.
+Also for
+.BR continue ,
+.BR skip ,
+.B promote
+and
+.B gui
+(there per job the page starts).
+.TP
+.BR \-\-notify ", " \-\-no\-notify
+Send the
+.B [notify]
+notices (see
+.BR NOTICES )
+even at a terminal, or not at all.
+Without either, a command sends them when it is not run at a terminal.
 .PP
 For
 .B import
@@ -202,6 +232,14 @@ The tests still decide; a merge gets at least three repair attempts.
 .TP
 .BR \-\-strategy " " each | batch
 Test each import on its own, or all together.
+When the imports, tested together, fail, diaspora bisects them (about
+log2
+.I n
+test runs for
+.I n
+imports) to find the first one with which the tests fail; that one gets
+the agent's repair attempts or is left out, the ones before it are done,
+and the ones after it are tested again.
 .TP
 .B \-\-no\-promote
 Leave the result on its import branch.
@@ -318,6 +356,62 @@ must be installed and logged in for the user the job runs as.
 A small script that sets these up and then runs diaspora is the easy way;
 .I examples/cron/
 in the diaspora sources has one.
+.SH NOTICES
+A
+.B [notify]
+section, in
+.I ~/.config/diaspora
+(yours alone),
+.I diaspora.local.conf
+or
+.IR diaspora.conf ,
+says whom to tell when a run needs someone:
+.PP
+.RS
+.nf
+[notify]
+	email = me@example.org
+	command = net\-chat post Simulator
+	on = ready waiting failed budget error
+.fi
+.RE
+.PP
+The events:
+.B ready
+(a run waits to be promoted),
+.B waiting
+(a run stopped at a conflict, a failing baseline or an interruption; told
+on every unattended run until it is finished),
+.B failed
+(commits failed),
+.B budget
+(the agent's cost limit was reached),
+.B error
+(an unattended run could not be done) and
+.B imported
+(not on by default);
+.B on = all
+is every one.
+A
+.B command
+gets the one\-line subject as its last argument and the whole notice on
+standard input, with
+.B DIASPORA_EVENT
+and
+.B DIASPORA_REPO
+set.
+Mail goes through
+.BR sendmail (8)
+(or
+.BR "sendmail = " \fIpath\fR );
+.BR "smtp = " \fIhost\fR[:\fIport\fR]
+sends it to a server instead,
+.B from
+sets the sender.
+Notices go out from
+.BR "auto \-\-cron" ,
+from the page, and from commands not run at a terminal.
+A notice that cannot be sent is a warning.
 .SH EXIT STATUS
 .TP
 .B 0
@@ -384,6 +478,11 @@ the triage cache, discussions
 .RI ( discussion.json ),
 agent prompts and answers, the locks.
 .TP
+.I .git/diaspora/needs.json
+For a commit whose cherry\-pick conflicted: the peer's earlier commits
+that last changed the conflicting lines and are not here
+.RI ( "builds on ..." ).
+.TP
 .I .git/diaspora/logs/
 Each agent call: its prompt, its answer, and a record of it
 .RI ( *.running
@@ -391,7 +490,7 @@ while it works, with its pid and Claude Code session id, which names
 its transcript under
 .IR ~/.claude/projects ;
 .I *.call
-afterwards).
+afterwards, with its cost).
 The page's Agent button lists them, shows the transcripts (live while
 a call works) and can kill a call.
 .TP
@@ -451,6 +550,20 @@ is, at its simplest:
 #!/bin/sh
 \&. "$HOME/.profile"
 for repo in "$@"; do diaspora \-C "$repo" auto \-\-cron; done
+.fi
+.RE
+.PP
+At most $3 of agent calls a night, and a word on net\-chat and by mail
+when a run waits or something failed (in
+.IR ~/.config/diaspora ):
+.PP
+.RS
+.nf
+[agent]
+	max\-cost = 3
+[notify]
+	email = me@example.org
+	command = net\-chat post Simulator
 .fi
 .RE
 .PP

@@ -40,6 +40,8 @@ class Agent:
         self.cost = 0.0
         self.calls = 0
         self.last_error = None
+        self.max_cost = conf.max_cost   # dollars for this Agent (None: any)
+        self.budget_hit = False
         self._lock = threading.Lock()     # triage batches run in parallel
 
     @property
@@ -49,6 +51,15 @@ class Agent:
     @property
     def port_enabled(self):
         return self.enabled and self.conf.port
+
+    @property
+    def over_budget(self):
+        """Has the cost limit been reached?  Then no more calls are made."""
+        return self.max_cost is not None and \
+            self.cost >= self.max_cost - 0.005
+
+    def budget_note(self):
+        return "the agent's cost limit ($%.2f) is reached" % self.max_cost
 
     def _command(self, mode, schema):
         conf = self.conf
@@ -80,11 +91,18 @@ class Agent:
         if not self.enabled:
             self.last_error = "no agent"
             return None
+        if self.over_budget:
+            self.budget_hit = True
+            self.last_error = self.budget_note()
+            return None
         cmd = self._command(mode, schema)
         session = None
         if self.conf.protocol != "plain":
             session = str(uuid.uuid4())       # names its transcript
             cmd += ["--session-id", session]
+            if self.max_cost is not None:     # one call cannot overspend
+                cmd += ["--max-budget-usd", "%.2f" % max(
+                    0.01, self.max_cost - self.cost)]
         env = dict(os.environ, DIASPORA_AGENT_MODE=mode,
                    DIASPORA_SCHEMA=json.dumps(schema))
         with self._lock:
@@ -117,8 +135,18 @@ class Agent:
             _killpg(proc.pid)
             out, err = proc.communicate()
         killed = _read_json(base + ".running").get("killed")
+        cost = None
+        if self.conf.protocol != "plain":     # (the claude envelope says)
+            try:
+                cost = float((_json_object(out) or {}).get("total_cost_usd"))
+            except (TypeError, ValueError):
+                cost = None
+        with self._lock:
+            self.cost += cost or 0.0
+        if self.over_budget:
+            self.budget_hit = True
         record.update(ended=time.time(), rc=proc.returncode,
-                      killed=bool(killed), timed_out=timed_out)
+                      killed=bool(killed), timed_out=timed_out, cost=cost)
         _write_json(base + ".call", record)
         try:
             os.unlink(base + ".running")
@@ -153,9 +181,7 @@ class Agent:
             return None
         if self.conf.protocol == "plain":
             return data
-        # the `claude -p --output-format json` envelope
-        with self._lock:
-            self.cost += float(data.get("total_cost_usd") or 0)
+        # the `claude -p --output-format json` envelope (its cost: ask())
         if data.get("is_error"):
             self.last_error = str(data.get("result") or "agent error")[:300]
             return None
@@ -248,6 +274,7 @@ def _summary(logs, path):
             "started": data.get("started"), "ended": end,
             "running": running, "killed": bool(data.get("killed")),
             "transcript": bool(data.get("session")),
+            "cost": data.get("cost"),
             "status": "working" if running else "stopped by you"
             if data.get("killed") else "timed out" if data.get("timed_out")
             else "gone" if path.endswith(".running") else
@@ -271,6 +298,29 @@ def recent_calls(logs, limit=20):
     out = [_summary(logs, p) for p in paths]
     return sorted(out, key=lambda c: (not c["running"],
                                       -(c["started"] or 0)))
+
+
+def spent(logs, since=None):
+    """(dollars, calls) the agent's finished calls under `logs` cost since
+    `since` (epoch seconds; default: the start of today).  Calls whose
+    cost is not known (killed, timed out, `plain` agents) count as calls."""
+    if since is None:
+        now = time.localtime()
+        since = time.mktime((now.tm_year, now.tm_mon, now.tm_mday, 0, 0, 0,
+                             0, 0, -1))
+    total, count = 0.0, 0
+    for path in glob.glob(os.path.join(logs, "*", "*.call")):
+        try:
+            if os.path.getmtime(path) < since:
+                continue
+        except OSError:
+            continue
+        data = _read_json(path)
+        if (data.get("ended") or 0) < since:
+            continue
+        count += 1
+        total += float(data.get("cost") or 0)
+    return total, count
 
 
 def kill(logs, call_id):

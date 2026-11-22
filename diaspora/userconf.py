@@ -15,6 +15,13 @@ diaspora.conf that names one wins):
 
     [agent]
         command = /opt/claude/bin/claude
+        max-cost = 5                # dollars per diaspora command
+
+and where to tell you that a run needs you (see notify.py):
+
+    [notify]
+        email = you@example.org
+        command = net-chat post Simulator
 
 ~/.config/diaspora may also be a directory holding a file `config`;
 $XDG_CONFIG_HOME replaces ~/.config, and $DIASPORA_CONFIG names the file
@@ -52,9 +59,17 @@ class UserConf:
         self.source = source
         self.repos = {}             # name -> path, in the file's order
         self.agent_command = []     # [agent] command = ..., if given
+        self.notify_entries = []    # [notify] (notify.py reads them)
+        self.agent_max_cost = None  # [agent] max-cost, if given
         for section, sub, key, value in entries:
+            if section == "notify":
+                self.notify_entries.append((key, value))
+                continue
             if section == "agent" and not sub and key == "command":
                 self.agent_command.append(value)
+                continue
+            if section == "agent" and not sub and key == "max-cost":
+                self.agent_max_cost = value
                 continue
             if section != "repo":
                 continue

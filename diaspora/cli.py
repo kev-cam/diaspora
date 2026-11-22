@@ -9,11 +9,13 @@ import time
 
 from . import __version__, scan, triage
 from . import discuss as D
+from . import needs as NE
+from . import notify as N
 from . import plan as P
 from . import ledger as L
 from . import tried as T
 from .agent import Agent
-from .config import CONF_NAME, KINDS, LOCAL_NAME, Config
+from .config import CONF_NAME, KINDS, LOCAL_NAME, Config, parse_cost
 from .gitutil import DiasporaError, NotARepo, NotYours, Repo, me
 from .session import Session, record, run_busy
 from .ui import UI
@@ -32,6 +34,8 @@ def make_agent(repo, conf, ui, args):
     enabled = not getattr(args, "no_agent", False)
     agent = Agent(conf.agent, repo.state_dir("logs", "triage"),
                   verbose=getattr(args, "verbose", False), enabled=enabled)
+    if getattr(args, "max_cost", None) is not None:
+        agent.max_cost = args.max_cost
     if enabled and conf.agent.enabled and not conf.agent.found:
         name = conf.agent.command[0]
         if name == "claude":
@@ -150,9 +154,37 @@ def resolve_picks(found, picks):
 
 
 def agent_cost(ui, agent):
-    if agent.cost:
-        ui.say("Agent: %d call%s, $%.2f." % (
-            agent.calls, "" if agent.calls == 1 else "s", agent.cost))
+    if agent.cost or agent.budget_hit:
+        ui.say("Agent: %d call%s, $%.2f%s." % (
+            agent.calls, "" if agent.calls == 1 else "s", agent.cost,
+            " - %s; what needed it waits for the next run"
+            % agent.budget_note() if agent.budget_hit else ""))
+
+
+def unwatched(args):
+    """Is nobody watching this command (so it should send notices)?"""
+    if getattr(args, "notify", False):
+        return True
+    if getattr(args, "no_notify", False):
+        return False
+    return not (sys.stdin.isatty() and sys.stdout.isatty())
+
+
+def notify_session(repo, conf, ui, agent, session, status, args=None):
+    """Send the notice for a run that ended with `status`, if one is due."""
+    if args is not None and not unwatched(args):
+        return []
+    if not session.data or status in (None, "nothing") and not \
+            agent.budget_hit:
+        return []
+    events, subject, body = N.report(
+        os.path.basename(repo.top), session.data["target"], status,
+        N.session_rows(session.data), agent,
+        log=getattr(session, "log_dir", None))
+    if status in ("paused", "blocked", "ready"):
+        body += ("\nSee `diaspora -C %s status`, or the `diaspora gui` "
+                 "page.\n" % repo.top)
+    return N.send(repo, conf, events, subject, body, ui.warn)
 
 
 def exit_code(session, status):
@@ -252,6 +284,7 @@ def cmd_import(repo, ui, args, direction="import"):
         status = session.start(direction, target, selected, entries, peer,
                                how=how)
         code = exit_code(session, status)
+        notify_session(repo, conf, ui, agent, session, status, args)
     elif entries:
         record(repo, conf, ui, agent, target, entries)
     agent_cost(ui, agent)
@@ -270,7 +303,10 @@ def cmd_auto(repo, ui, args):
                             % (repo.top, " (pid %s)" % lock.holder
                                if lock.holder else ""))
     try:
-        return run_auto(repo, ui, args)["code"]
+        res = run_auto(repo, ui, args)
+        if res["status"] and unwatched(args):
+            notify_plan(repo, res, ui.warn)
+        return res["code"]
     finally:
         lock.release()
 
@@ -281,7 +317,7 @@ def run_auto(repo, ui, args):
     agent = make_agent(repo, conf, ui, args)
     target = pick_target(repo, conf, args)
     res = {"code": 0, "target": target, "plan": None, "status": None,
-           "conf": conf, "before": repo.rev(target)}
+           "conf": conf, "before": repo.rev(target), "agent": agent}
     running = Session(repo, conf, ui, agent, interactive=False).exists()
     if running and not args.dry_run:
         raise DiasporaError(
@@ -343,9 +379,12 @@ def auto_cron(repo, args):
             return 0                   # a run is at work (the page?): fine
         state = run_state(repo.top)
         if state:
-            print("diaspora auto: %s: nothing imported; %s.\nIt needs you: "
-                  "diaspora -C %s status, then continue, promote or abort."
-                  % (name, state, repo.top))
+            text = ("diaspora auto: %s: nothing imported; %s.\nIt needs "
+                    "you: diaspora -C %s status, then continue, promote or "
+                    "abort." % (name, state, repo.top))
+            print(text)
+            notify_cron(repo, args, ["waiting"], "diaspora: %s: nothing "
+                        "imported; %s" % (name, state), text)
             return 3
         log = os.path.abspath(args.log) if args.log else P.cron_log(repo)
         res, failure = None, None
@@ -356,15 +395,25 @@ def auto_cron(repo, args):
                 failure = str(exc)
                 print("diaspora: " + failure, file=sys.stderr)
         if failure:
-            print("diaspora auto: %s: %s\nLog: %s" % (name, failure, log),
-                  file=sys.stderr)
+            text = "diaspora auto: %s: %s\nLog: %s" % (name, failure, log)
+            print(text, file=sys.stderr)
+            notify_cron(repo, args, ["error"], "diaspora: %s: the "
+                        "unattended run failed" % name, text)
             return 1
         plan = res["plan"]
         if not plan.stages:
+            if res["agent"].budget_hit:
+                notify_plan(repo, res, None, log)
             return 0
         for line in cron_summary(repo, name, res):
             print(line)
+        agent = res["agent"]
+        if agent.calls:
+            print("Agent: %d call%s, $%.2f%s." % (
+                agent.calls, "" if agent.calls == 1 else "s", agent.cost,
+                " - %s" % agent.budget_note() if agent.budget_hit else ""))
         print("Log: %s" % log)
+        notify_plan(repo, res, None, log)
         return res["code"]
     finally:
         lock.release()
@@ -398,6 +447,38 @@ class to_log:
             os.dup2(copy, fd)
             os.close(copy)
         self.handle.close()
+
+
+def notify_cron(repo, args, events, subject, text):
+    """A notice from `auto --cron` that has no plan to tell of."""
+    try:
+        conf = Config.load(repo)
+    except DiasporaError:
+        conf = None
+    N.send(repo, conf, events, subject, text + "\n",
+           lambda msg: print("diaspora: " + msg, file=sys.stderr))
+
+
+def notify_plan(repo, res, warn=None, log=None):
+    """The notice for a carried-out plan (or one that stopped)."""
+    name = os.path.basename(repo.top)
+    plan = res["plan"]
+    rows = []
+    lines = []
+    if plan is not None and plan.stages:
+        became = P.outcome(repo, res["conf"], plan)
+        rows = [("done" if became[c.sha] in (L.APPLIED, L.ADAPTED)
+                 else became[c.sha], c.sha, c.peer, c.subject, "")
+                for c in plan.commits]
+        lines = cron_summary(repo, name, res)
+    status = res["status"] or "nothing"
+    if status not in ("done", "promoted", "nothing"):
+        status = status if status in ("paused", "blocked", "ready") \
+            else "waiting"
+    events, subject, body = N.report(name, res["target"], status, rows,
+                                     res.get("agent"), lines, log)
+    return N.send(repo, res["conf"], events, subject, body, warn or (
+        lambda msg: print("diaspora: " + msg, file=sys.stderr)))
 
 
 def cron_summary(repo, name, res):
@@ -520,6 +601,9 @@ def cmd_show(repo, ui, args):
     thread = D.Discussion(repo).thread(commit.sha)
     if thread:
         ui.say("\ndiscussed (`diaspora discuss`):\n" + D.as_text(thread))
+    needs = NE.Store(repo).get(commit.sha)
+    if needs:
+        ui.say("\nwhen it last conflicted, it %s" % NE.describe(needs))
     if not cached:
         ui.say("\nkind (from the message): %s" % commit.kind)
     return 0
@@ -586,12 +670,18 @@ def _session(repo, ui, args):
 
 def cmd_continue(repo, ui, args):
     session = _session(repo, ui, args)
-    return exit_code(session, session.resume())
+    status = session.resume()
+    notify_session(repo, session.conf, ui, session.agent, session, status,
+                   args)
+    return exit_code(session, status)
 
 
 def cmd_skip(repo, ui, args):
     session = _session(repo, ui, args)
-    return exit_code(session, session.skip())
+    status = session.skip()
+    notify_session(repo, session.conf, ui, session.agent, session, status,
+                   args)
+    return exit_code(session, status)
 
 
 def cmd_abort(repo, ui, args):
@@ -943,6 +1033,13 @@ def cmd_init(repo, ui, args):
 
 # -- argument parsing -----------------------------------------------------------
 
+def dollars(text):
+    try:
+        return parse_cost(text, "--max-cost")
+    except DiasporaError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="diaspora",
@@ -957,6 +1054,15 @@ def build_parser():
     parser.add_argument("--version", action="version",
                         version="diaspora " + __version__)
     sub = parser.add_subparsers(dest="cmd", metavar="command")
+
+    def cost_and_notice(p):
+        p.add_argument("--max-cost", type=dollars, metavar="DOLLARS",
+                       help="stop calling the agent once its calls cost this "
+                            "much (default: agent.max-cost, else no limit)")
+        p.add_argument("--notify", action="store_true",
+                       help="send the [notify] notices even at a terminal")
+        p.add_argument("--no-notify", action="store_true",
+                       help="send no notices")
 
     def scanning(p, picks=True):
         p.add_argument("peers", nargs="*", help="peers to look at "
@@ -979,6 +1085,7 @@ def build_parser():
                             "diaspora.target says")
         p.add_argument("-v", "--verbose", action="store_true",
                        help="show test and agent output as it runs")
+        cost_and_notice(p)
         if picks:
             p.add_argument("-y", "--yes", action="store_true",
                            help="do not ask: take the suggested commits and "
@@ -1066,6 +1173,7 @@ def build_parser():
                        help="do not ask before promoting")
         p.add_argument("--no-agent", action="store_true")
         p.add_argument("-v", "--verbose", action="store_true")
+        cost_and_notice(p)
         if name == "promote":
             p.add_argument("--include", action="append", metavar="COMMIT",
                            help="a commit that failed its tests goes in "
@@ -1123,6 +1231,8 @@ def build_parser():
     p.add_argument("--here", action="store_true",
                    help="import into the branch you are on")
     p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--max-cost", type=dollars, metavar="DOLLARS",
+                   help="cost limit for the agent, per job the page starts")
     p.set_defaults(func=cmd_gui)
     p = sub.add_parser("repos", help="the repositories in "
                        "~/.config/diaspora")

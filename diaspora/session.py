@@ -19,6 +19,7 @@ import time
 
 from . import discuss as D
 from . import ledger as L
+from . import needs as N
 from . import scan
 from . import tried as T
 from .gitutil import DiasporaError, GitError, run
@@ -274,6 +275,11 @@ class Session:
     def _run(self):
         items = self.data["items"]
         each = self.conf.strategy == "each"
+        if self.data.get("bisect_tip"):
+            # stopped while bisecting: the branch holds only some imports
+            self.ws.git("reset", "--quiet", "--hard", self.data["bisect_tip"])
+            self.data["bisect_tip"] = None
+            self.save()
         try:
             if self.data.get("retest"):
                 # the run was moved onto a new target: what it holds so far
@@ -349,6 +355,14 @@ class Session:
         item["state"], item["note"] = "failed", note
         if tried:
             self._tried(item, note)
+
+    def _leave(self, item):
+        """Leave a commit that needs the agent for a later run: its cost
+        limit is reached.  Not an attempt: nothing goes into diaspora.log."""
+        self._fail(item, "left for later: %s" % self.agent.budget_note(),
+                   tried=False)
+        item["untried"] = True
+        self.ui.step("-> left for later: %s" % self.agent.budget_note())
 
     # -- failed attempts, and what to do with them ------------------------------------
     def _attempt_ref(self, item):
@@ -484,6 +498,8 @@ class Session:
         out = []
         date = time.strftime("%Y-%m-%d")
         for item in self.data["items"] if items is None else items:
+            if item.get("untried") and not item.get("tried"):
+                continue            # left for later (cost limit): not tried
             if item["state"] == "failed":
                 outcome = "failed"
             elif item.get("choice") == "include":
@@ -518,6 +534,8 @@ class Session:
                                           self.data["dir"]))
             unmerged = self._unmerged()
             item["conflicts"] = unmerged
+            needs = self._needs(item, peer, unmerged)
+            builds = "; " + N.describe(needs) if needs else ""
             staged = not self.ws.ok("diff", "--cached", "--quiet")
             if proc.returncode and not unmerged and not staged:
                 first = (proc.stderr.strip().splitlines() or ["no output"])[0]
@@ -533,18 +551,20 @@ class Session:
                         if rewritten else
                         "clean; the agent checks it against the discussion")
                 self.ui.step("cherry-pick: %s" % what)
+                if self.agent.port_enabled and self.agent.over_budget:
+                    return self._leave(item)
                 if self.agent.port_enabled:
                     # (to tell whether the agent changed a clean pick)
                     before = None if unmerged else self.ws.git(
                         "write-tree")
                     status, summary = self._port(item, commit, unmerged,
                                                  rewritten)
-                    self._tried(item, "%s%s; agent: %s - %s" % (
+                    self._tried(item, "%s%s%s; agent: %s - %s" % (
                         "cherry-pick: conflicts in " + ", ".join(unmerged)
                         if unmerged else "cherry-pick applies, but touches "
                         "code rewritten here" if rewritten else
-                        "cherry-pick: clean", "; asked to merge" if merge
-                        else "", status, summary))
+                        "cherry-pick: clean", builds, "; asked to merge"
+                        if merge else "", status, summary))
                     if status in (L.SUPERSEDED, L.NOT_APPLICABLE):
                         self._reset(item["head0"])
                         item["state"], item["note"] = status, summary
@@ -552,9 +572,9 @@ class Session:
                     if status == "partial" and merge:
                         summary = "merged in part: " + summary
                     elif status != "ported":
-                        return self._fail(item, "agent could not %s it: %s"
+                        return self._fail(item, "agent could not %s it: %s%s"
                                           % ("merge" if merge else "port",
-                                             summary), tried=False)
+                                             summary, builds), tried=False)
                     adapted, item["note"] = True, summary
                     if before and not self._unmerged():
                         self.ws.git("add", "--update")
@@ -564,13 +584,39 @@ class Session:
                     return None
                 elif unmerged:
                     return self._fail(item, "conflicts in " + ", ".join(
-                        unmerged[:6]))
+                        unmerged[:6]) + builds)
             else:
                 self.ui.step("cherry-pick: clean")
             self._commit(item, commit, adapted)
         except GitError as exc:
             self._fail(item, str(exc))
         return None
+
+    def _needs(self, item, peer, unmerged):
+        """What the conflicting commit builds on that is not here (and
+        forget it for a commit that applies now)."""
+        if self.export:
+            return []
+        store = N.Store(self.repo)
+        if not unmerged:
+            store.put(item["sha"], [])
+            item.pop("needs", None)
+            return []
+        present = {i["sha"] for i in self.data["items"]
+                   if i["state"] in ("picked", "done")}
+        try:
+            needs = N.prerequisites(self.repo, self.conf, peer, item["sha"],
+                                    self.data["target"], unmerged, present)
+        except (GitError, DiasporaError, OSError) as exc:
+            self.ui.step("(could not tell what it builds on: %s)" % exc)
+            return []
+        store.put(item["sha"], needs)
+        if needs:
+            item["needs"] = needs
+            self.ui.step("it %s" % N.describe(needs))
+        else:
+            item.pop("needs", None)
+        return needs
 
     def _commit(self, item, commit, adapted):
         """Commit what is staged for `item`; False if it is not ready."""
@@ -644,6 +690,16 @@ class Session:
             state = ("the cherry-pick applied without conflicts.  Look it "
                      "over against the discussion below, and change it as "
                      "the person asked.")
+        if item.get("needs"):
+            state += ("\nThe conflicting lines were last changed in %s by "
+                      "commits this repository does not have, so the "
+                      "conflicts probably come from them:\n%s\nDo not bring "
+                      "those commits in; adapt this one to our code.  If it "
+                      "cannot work without them, report failed and say which "
+                      "it needs." % (peer.name, "\n".join(
+                          "  %s %s (%s here)" % (n["sha"][:12], n["subject"],
+                                                 n["verdict"])
+                          for n in item["needs"])))
         divergence = ""
         if not self.export and (self.conf.rewritten or self.conf.removed):
             divergence = ("\nHow this repository differs from its peers: "
@@ -740,8 +796,15 @@ class Session:
                     failed, sha[:10], log))
         return self.tester.load(sha, level) or set()
 
-    def _test_item(self, item):
-        levels = self._levels(item)
+    def _test_item(self, item, failure=None, base=None, levels=None):
+        """Test one import, have the agent repair it if it fails.
+
+        `failure`: a failing test run of it already made (by the bisection),
+        so as not to run it again; `base`: the code to compare against, if
+        not the code right before it (the batch's base, when bisecting: the
+        imports between passed on it); `levels`: those to pass, if not its
+        own (the batch's, when bisecting)."""
+        levels = levels or self._levels(item)
         if not levels:
             item["state"], item["tests"] = "done", []
             if not self.conf.has_requirements() and not self.export:
@@ -752,22 +815,28 @@ class Session:
         if item.get("how") == "merge" and self.agent.port_enabled:
             attempts = max(attempts, MERGE_FIX_ATTEMPTS)
         tag = "%s-%s" % (item["peer"], item["sha"][:10])
+        ref = base or item["head0"]
         while True:
-            ok, level, log = self.tester.run(
-                levels, tag, self._env(item),
-                lambda name: self._reference(item["head0"], name),
-                lambda name: self._reference(item["head0"], name, True))
+            if failure:
+                ok, level, log = False, failure["level"], failure["log"]
+                detail, compared = failure["detail"], failure["compared"]
+                new, failure = failure["new"], None
+            else:
+                ok, level, log = self.tester.run(
+                    levels, tag, self._env(item),
+                    lambda name: self._reference(ref, name),
+                    lambda name: self._reference(ref, name, True))
+                detail, compared = self.tester.detail, self.tester.compared
+                new = self.tester.new_failures
             if ok:
                 item["state"] = "done"
                 item["tests"] = self.conf.chain(levels)
                 return
-            detail = self.tester.detail
-            if not self.tester.compared:
+            if not compared and not base:
                 self._baseline(item, level)
             item["setback"] = True
             self._tried(item, T.tests_line(
-                level, self.tester.new_failures,
-                "" if self.tester.compared else T.first_error(
+                level, new, "" if compared else T.first_error(
                     log, (self.ws.path, self.ws.build))))
             if attempts > 0:
                 attempts -= 1
@@ -778,6 +847,12 @@ class Session:
             return
 
     def _fix(self, item, level, log, detail=""):
+        if self.agent.over_budget:
+            self.agent.budget_hit = True
+            self.ui.step("agent: no repair: %s" % self.agent.budget_note())
+            self._tried(item, "agent repair: not tried, %s"
+                        % self.agent.budget_note())
+            return False
         prompt = FIX_PROMPT.format(
             ws=self.ws.path, sha=item["sha"], subject=item["subject"],
             source=item["peer"], level=level,
@@ -834,38 +909,119 @@ class Session:
             levels += [lv for lv in self._levels(item) if lv not in levels]
         if not picked:
             return
-        if levels:
-            self.ui.say("Testing %d import%s together ..." % (
-                len(picked), "" if len(picked) == 1 else "s"))
-            ok, level, log = self.tester.run(
-                levels, "batch", None,
-                lambda name: self._reference(picked[0]["head0"], name),
-                lambda name: self._reference(picked[0]["head0"], name, True))
-        else:
-            ok = True
-        if ok:
-            for item in picked:
-                item["state"], item["tests"] = "done", \
-                    self.conf.chain(levels)
-            self.save()
+        if not levels:
+            self._passed(picked, levels)
             return
-        self.ui.say("The batch fails %s; testing the imports one by one."
-                    % level)
-        self._reset(picked[0]["head0"])
-        for num, item in enumerate(picked, 1):
-            self.ui.item(num, len(picked), item)
-            item["head0"] = self.ws.head()
-            proc = self.ws.proc("cherry-pick", "--allow-empty", item["our"],
-                                check=False)
-            if proc.returncode:
-                self.ws.proc("cherry-pick", "--abort", check=False)
-                self._fail(item, "does not apply without an earlier import "
-                                 "that failed its tests")
-            else:
-                item["our"] = self.ws.head()
-                self._test_item(item)
+        base = picked[0]["head0"]
+        self.ui.say("Testing %d import%s together ..." % (
+            len(picked), "" if len(picked) == 1 else "s"))
+        ok, level, log = self._run_levels(levels, "batch", base)
+        if ok:
+            self._passed(picked, levels)
+            return
+        if not self.tester.compared:
+            self._baseline(picked[0], level)
+        self._bisect(picked, levels, base, self._failure(level, log))
+
+    def _run_levels(self, levels, tag, base):
+        """Run `levels` on what the run's branch holds now, against the
+        failures measured on `base` (the code before the imports)."""
+        return self.tester.run(
+            levels, tag, None, lambda name: self._reference(base, name),
+            lambda name: self._reference(base, name, True))
+
+    def _failure(self, level, log):
+        """What the last failing test run found, for _test_item()."""
+        return {"level": level, "log": log, "detail": self.tester.detail,
+                "compared": self.tester.compared,
+                "new": list(self.tester.new_failures)}
+
+    def _passed(self, items, levels):
+        for item in items:
+            item["state"], item["tests"] = "done", self.conf.chain(levels)
+        self.save()
+
+    def _bisect(self, picked, levels, base, failure):
+        """The imports, tested together, fail: find the one that breaks
+        them by bisecting (a test run for about half of those left, each
+        time), let it be repaired or fail on its own, and test the rest
+        again.  The imports before it passed together; those after it are
+        put back on top and tested again (and bisected, if they fail)."""
+        data, ws = self.data, self.ws
+        while picked:
+            if len(picked) > 1:
+                runs = (len(picked) - 1).bit_length()
+                self.ui.say("The batch fails %s; bisecting %d imports to find "
+                            "the one that breaks it (about %d test run%s)."
+                            % (failure["level"], len(picked), runs,
+                               "" if runs == 1 else "s"))
+            tip = ws.head()
+            data["bisect_tip"] = tip
             self.save()
-            self._report(item)
+            lo, hi = 0, len(picked) - 1         # picked[hi] is known to fail
+            found = {hi: failure}
+            try:
+                while lo < hi:
+                    mid = (lo + hi) // 2
+                    item = picked[mid]
+                    self.ui.step("bisect: the first %d of %d, up to %s %s"
+                                 % (mid + 1, len(picked), item["sha"][:10],
+                                    item["subject"][:50]))
+                    ws.git("reset", "--quiet", "--hard", item["our"])
+                    ok, level, log = self._run_levels(
+                        levels, "bisect-%s" % item["sha"][:10], base)
+                    if ok:
+                        lo = mid + 1
+                    else:
+                        found[mid] = self._failure(level, log)
+                        hi = mid
+            finally:
+                ws.git("reset", "--quiet", "--hard", tip)
+            data["bisect_tip"] = None
+            culprit = picked[lo]
+            if lo:
+                self._passed(picked[:lo], levels)
+            self.ui.say("It is %s %s (from %s)." % (
+                culprit["sha"][:10], culprit["subject"][:60],
+                culprit["peer"]))
+            self._tried(culprit, "the batch of %d failed test %s; bisecting "
+                        "it found this import to be the first that fails"
+                        % (len(picked), found[lo]["level"]))
+            rest = picked[lo + 1:]
+            # the culprit on top of the imports that passed, alone
+            ws.git("reset", "--quiet", "--hard", culprit["our"])
+            self._test_item(culprit, failure=found[lo], base=base,
+                            levels=levels)
+            self.save()
+            self._report(culprit)
+            if not rest:
+                return
+            # the rest back on top, as they were picked
+            fixed = culprit["state"] == "done"
+            for item in rest:
+                item["head0"] = ws.head()
+                proc = ws.proc("cherry-pick", "--allow-empty", item["our"],
+                               check=False)
+                if proc.returncode:
+                    ws.proc("cherry-pick", "--abort", check=False)
+                    ws.git("reset", "--quiet", "--hard", item["head0"])
+                    self._fail(item, "does not apply on top of %s %s"
+                               % ("the repaired" if fixed else
+                                  "the imports, without", culprit["sha"][:10]))
+                    self._report(item)
+                else:
+                    item["our"] = ws.head()
+            self.save()
+            picked = [i for i in rest if i["state"] == "picked"]
+            if not picked:
+                return
+            self.ui.say("Testing the %d import%s after it again ..." % (
+                len(picked), "" if len(picked) == 1 else "s"))
+            ok, level, log = self._run_levels(levels, "batch", base)
+            if ok:
+                self._passed(picked, levels)
+                return
+            failure = self._failure(level, log)
 
     # -- recording ------------------------------------------------------------------
     def _entries(self):
@@ -956,6 +1112,13 @@ class Session:
         for item in failed:
             self.ui.say("  failed  %s %s  %s" % (
                 item["sha"][:10], item["subject"][:50], item["note"]))
+            for need in item.get("needs") or []:
+                first = need["sha"][:10]
+                self.ui.say("          to bring both in: %s`diaspora import "
+                            "--pick %s --pick %s`" % (
+                                "`diaspora reopen %s`, then " % first
+                                if need["verdict"] == L.REJECTED else "",
+                                first, item["sha"][:10]))
         if data.get("log"):
             self.ui.say("What did not work goes into %s." % self.conf.log)
         tip = self.repo.rev(data["branch"])
@@ -1097,6 +1260,8 @@ class Session:
         self.ui.warn("%s %s does not apply cleanly and no agent is "
                      "available to port it." % (item["sha"][:10],
                                                 item["subject"][:60]))
+        if item.get("needs"):
+            self.ui.say("It %s." % N.describe(item["needs"]))
         self.ui.say("Resolve it in %s (edit, then `git add`), then run "
                     "`diaspora continue`." % self.ws.path)
         self.ui.say("`diaspora skip` leaves this commit out; `diaspora "

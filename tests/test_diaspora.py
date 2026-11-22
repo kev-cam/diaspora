@@ -783,15 +783,89 @@ class ImportTests(World):
         self.assertIn("test compile failed: src/c.c:1: error: BREAK", block)
         self.assertNotIn(self.tmp, block)
 
-    def test_batch_falls_back_to_each(self):
+    def test_batch_falls_back_to_bisecting(self):
         out = self.run_cli("import", "--yes", "--strategy", "batch",
                            "--pick", self.p1, "--pick", self.p5, code=4)
-        self.assertIn("testing the imports one by one", out)
+        self.assertIn("bisecting 2 imports to find the one that breaks it",
+                      out)
+        self.assertIn("It is %s Fix typo handling in c" % self.p5[:10], out)
         ledger = self.ledger()
         self.assertEqual(ledger[self.p1]["verdict"], "applied")
         self.assertEqual(ledger[self.p5]["verdict"], "failed")
         self.assertIn("return 2", self.read("src/a.c"))
         self.assertFalse(git(self.ours, "ls-tree", "main", "src/c.c"))
+
+    def test_bisecting_finds_the_import_and_tests_the_rest_again(self):
+        p8 = self.commit(self.peer, "Add y support", {"src/y.c": "y\n"})
+        out = self.run_cli("import", "--yes", "--strategy", "batch",
+                           "--pick", self.p1, "--pick", self.p3, "--pick",
+                           self.p5, "--pick", p8, code=4)
+        # 4 imports: the first 2 pass, the first 3 fail: p5 it is
+        self.assertEqual(out.count("bisect: the first"), 2)
+        self.assertIn("bisect: the first 2 of 4, up to %s" % self.p3[:10],
+                      out)
+        self.assertIn("bisect: the first 3 of 4, up to %s" % self.p5[:10],
+                      out)
+        self.assertIn("Testing the 1 import after it again", out)
+        ledger = self.ledger()
+        self.assertEqual({sha: ledger[sha]["verdict"] for sha in (
+            self.p1, self.p3, self.p5, p8)}, {
+            self.p1: "applied", self.p3: "applied", self.p5: "failed",
+            p8: "applied"})
+        self.assertEqual(self.read("src/y.c"), "y")
+        self.assertFalse(git(self.ours, "ls-tree", "main", "src/c.c"))
+        block = self.tried()[self.p5][0]
+        self.assertIn("the batch of 4 failed test regress; bisecting it "
+                      "found this import", block)
+        self.assertEqual(set(self.tried()), {self.p5})
+
+    def test_bisecting_hands_the_import_to_the_agent(self):
+        p8 = self.commit(self.peer, "Add y support", {"src/y.c": "y\n"})
+        self.use_fake_agent()
+        os.environ["FAKE_FIX"] = "sed -i s/BREAK/fine/ src/c.c"
+        out = self.run_cli("import", "--yes", "--strategy", "batch",
+                           "--pick", self.p1, "--pick", self.p5, "--pick",
+                           p8, code=0)
+        self.assertIn("It is %s" % self.p5[:10], out)
+        ledger = self.ledger()
+        self.assertEqual(ledger[self.p5]["verdict"], "adapted")
+        self.assertEqual(ledger[p8]["verdict"], "applied")
+        self.assertEqual(self.read("src/c.c"), "fine")
+        self.assertEqual(self.read("src/y.c"), "y")
+
+    def test_a_conflict_names_what_the_commit_builds_on(self):
+        q1 = self.commit(self.peer, "Rename line4", {
+            "src/b.c": "line1\nline2 peer fix\nline3\nline4 renamed\n"
+                       "line5\n"})
+        q2 = self.commit(self.peer, "Use the renamed line4", {
+            "src/b.c": "line1\nline2 peer fix\nline3\nline4 renamed used\n"
+                       "line5\n"})
+        self.run_cli("fetch", code=0)
+        self.run_cli("reject", q1, "-m", "not for us", code=0)
+        out = self.run_cli("import", "--yes", "--pick", q2, code=4)
+        say = 'builds on %s "Rename line4" (rejected)' % q1[:10]
+        self.assertIn("it " + say, out)
+        self.assertIn("to bring both in: `diaspora reopen %s`, then "
+                      "`diaspora import --pick %s --pick %s`" % (
+                          q1[:10], q1[:10], q2[:10]), out)
+        ledger = self.ledger()
+        self.assertEqual(ledger[q2]["verdict"], "failed")
+        self.assertIn("conflicts in src/b.c; " + say, ledger[q2]["note"])
+        self.assertIn(say, self.tried()[q2][0])
+        out = self.run_cli("show", q2, code=0)
+        self.assertIn("when it last conflicted, it " + say, out)
+        # a conflict with our own change builds on nothing of the peer's
+        self.run_cli("import", "--yes", "--pick", self.p4, code=4)
+        self.assertNotIn("builds on", self.ledger()[self.p4]["note"])
+        # with it, both come in
+        self.run_cli("reopen", q1, code=0)
+        self.run_cli("import", "--yes", "--pick", q1, "--pick", q2, code=0)
+        ledger = self.ledger()
+        self.assertEqual((ledger[q1]["verdict"], ledger[q2]["verdict"]),
+                         ("applied", "applied"))
+        self.assertIn("line4 renamed used", self.read("src/b.c"))
+        out = self.run_cli("show", q2, code=0)
+        self.assertNotIn("when it last conflicted", out)
 
     def test_batch_passes(self):
         self.run_cli("import", "--yes", "--strategy", "batch",
@@ -1584,6 +1658,63 @@ class GuiTests(World):
                                                "clear": True})
         self.assertEqual(out["thread"], [])
 
+    def test_bring_both_in(self):
+        q1 = self.commit(self.peer, "Rename line4", {
+            "src/b.c": "line1\nline2 peer fix\nline3\nline4 renamed\n"
+                       "line5\n"})
+        q2 = self.commit(self.peer, "Use the renamed line4", {
+            "src/b.c": "line1\nline2 peer fix\nline3\nline4 renamed used\n"
+                       "line5\n"})
+        self.post("/api/scan", {"fetch": True})
+        self.post("/api/mark", {"commits": [q1], "mark": "reject"})
+        self.post("/api/mark", {"commits": [q2], "mark": "accept"})
+        self.post("/api/apply", {})
+        run = self.call("/api/state")[1]["run"]
+        item = next(i for i in run["items"] if i["sha"] == q2)
+        self.assertEqual(item["state"], "failed")
+        self.assertEqual([(n["sha"], n["verdict"]) for n in item["needs"]],
+                         [(q1, "not imported")])     # (rejected in the run)
+        self.post("/api/run", {"action": "promote"})
+        state = self.call("/api/state")[1]
+        row = next(c for c in state["commits"] if c["commit"] == q2)
+        self.assertEqual([n["sha"] for n in row["needs"]], [q1])
+        self.assertNotIn(q1, [c["commit"] for c in state["commits"]])
+        self.post("/api/bring", {"commit": q2})
+        state = self.call("/api/state")[1]
+        listed = [c["commit"] for c in state["commits"]]
+        self.assertLess(listed.index(q1), listed.index(q2))
+        marks = {c["commit"]: c["mark"] for c in state["commits"]}
+        self.assertEqual((marks[q1], marks[q2]), ("accept", "retry"))
+        brought = next(c for c in state["commits"] if c["commit"] == q1)
+        self.assertTrue(brought["brought"])
+        self.post("/api/scan", {"fetch": False})       # it stays, marked
+        listed = [c["commit"] for c in self.call("/api/state")[1]["commits"]]
+        self.assertIn(q1, listed)
+        self.post("/api/apply", {})
+        self.post("/api/run", {"action": "promote"})
+        ledger = self.ledger()
+        self.assertEqual((ledger[q1]["verdict"], ledger[q2]["verdict"]),
+                         ("applied", "applied"))
+        listed = [c["commit"] for c in self.call("/api/state")[1]["commits"]]
+        self.assertNotIn(q1, listed)
+
+    def test_the_page_tells_of_its_runs(self):
+        notices = os.path.join(self.tmp, "notices")
+        where = os.environ["DIASPORA_CONFIG"]
+        os.makedirs(os.path.dirname(where), exist_ok=True)
+        with open(where, "a") as handle:
+            handle.write("[notify]\n\tcommand = sh -c 'echo \"$0\" >> %s'\n"
+                         % notices)
+        self.post("/api/mark", {"commits": [self.p1, self.p5],
+                                "mark": "accept"})
+        self.post("/api/apply", {})
+        with open(notices) as handle:
+            self.assertEqual(handle.read(), "diaspora: ours: 1 imported, 1 "
+                             "failed; ready to promote\n")
+        out = self.call("/api/calls")[1]
+        self.assertEqual(out["today"], {"cost": 0, "calls": 0})
+        self.assertIsNone(out["limit"])
+
     def test_agent_calls(self):
         self.use_fake_agent()
         self.app.args.no_agent = False
@@ -2028,3 +2159,178 @@ class ExportTests(World):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CostAndNoticeTests(World):
+    """What the agent costs, its limit, and the notices of runs."""
+
+    def setUp(self):
+        super().setUp()
+        self.notices = os.path.join(self.tmp, "notices.jsonl")
+        self.mails = os.path.join(self.tmp, "mails")
+        self.notifier = os.path.join(self.tmp, "notifier")
+        with open(self.notifier, "w") as handle:
+            handle.write("#!%s\nimport json, os, sys\n"
+                         "with open(%r, 'a') as f:\n"
+                         "    f.write(json.dumps({'argv': sys.argv[1:], "
+                         "'stdin': sys.stdin.read(), 'event': "
+                         "os.environ['DIASPORA_EVENT']}) + '\\n')\n"
+                         % (sys.executable, self.notices))
+        os.chmod(self.notifier, 0o755)
+        self.sendmail = os.path.join(self.tmp, "sendmail")
+        with open(self.sendmail, "w") as handle:
+            handle.write("#!/bin/sh\necho \"args: $*\" >> %s\ncat >> %s\n"
+                         % (self.mails, self.mails))
+        os.chmod(self.sendmail, 0o755)
+
+    def user_notify(self, extra=""):
+        where = os.environ["DIASPORA_CONFIG"]
+        os.makedirs(os.path.dirname(where), exist_ok=True)
+        with open(where, "a") as handle:
+            handle.write("[notify]\n\tcommand = %s post Simulator\n"
+                         "\temail = you@example.org\n\tsendmail = %s\n%s"
+                         % (self.notifier, self.sendmail, extra))
+
+    def sent(self):
+        try:
+            with open(self.notices) as handle:
+                return [json.loads(line) for line in handle]
+        except OSError:
+            return []
+
+    def test_cron_sends_a_notice(self):
+        self.user_notify()
+        self.run_cli("auto", "--no-agent", "--cron", code=0)
+        sent = self.sent()
+        self.assertEqual(len(sent), 1)
+        subject = "diaspora: ours: 1 imported into main, 2 failed"
+        self.assertEqual(sent[0]["argv"], ["post", "Simulator", subject])
+        self.assertEqual(sent[0]["event"], "failed")
+        self.assertIn("1 of 3 planned commits imported", sent[0]["stdin"])
+        self.assertRegex(sent[0]["stdin"], r"failed +%s up" % self.p4[:10])
+        self.assertIn("Log: ", sent[0]["stdin"])
+        with open(self.mails) as handle:
+            mail = handle.read()
+        self.assertIn("args: -t -oi", mail)
+        self.assertIn("To: you@example.org", mail)
+        self.assertIn("Subject: " + subject, mail)
+        # nothing to import the next night: nothing to tell
+        self.run_cli("auto", "--no-agent", "--cron", code=0)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_only_the_events_asked_for(self):
+        self.user_notify("\ton = imported\n")
+        self.run_cli("auto", "--no-agent", "--cron", code=0)
+        self.assertEqual([n["event"] for n in self.sent()], ["imported"])
+
+    def test_a_run_that_waits_is_told_every_night(self):
+        self.user_notify("\ton = waiting\n")
+        self.commit(self.ours, "Break the regression on purpose", {
+            "src/broken.c": "BREAK\n"})
+        self.run_cli("auto", "--no-agent", "--cron", code=3)
+        self.run_cli("auto", "--no-agent", "--cron", code=3)
+        sent = self.sent()
+        self.assertEqual([n["event"] for n in sent], ["waiting", "waiting"])
+        self.assertEqual(sent[0]["argv"][-1], "diaspora: ours: a run is "
+                         "stopped and needs you")
+        self.assertRegex(sent[1]["argv"][-1], r"^diaspora: ours: nothing "
+                         r"imported; run \S+ stopped \(blocked, or "
+                         r"interrupted\)$")
+
+    def test_a_bad_notify_section_is_a_warning(self):
+        self.user_notify("\ton = sometimes\n")
+        self.run_cli("import", "--yes", "--no-agent", "--pick", self.p1,
+                     code=0)
+        self.assertIn("unknown event sometimes", self.last_err)
+        self.assertEqual(self.sent(), [])
+
+    def test_a_command_not_at_a_terminal_tells(self):
+        self.user_notify()
+        self.run_cli("import", "--yes", "--no-agent", "--no-promote",
+                     "--pick", self.p1, "--pick", self.p5, code=4)
+        sent = self.sent()
+        self.assertEqual([n["event"] for n in sent], ["ready,failed"])
+        self.assertEqual(sent[0]["argv"][-1], "diaspora: ours: 1 imported, "
+                         "1 failed; ready to promote")
+        self.assertIn("diaspora -C %s status" % self.ours, sent[0]["stdin"])
+        self.run_cli("abort", code=0)
+        self.run_cli("import", "--yes", "--no-agent", "--no-notify",
+                     "--pick", self.p1, code=0)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_the_cost_limit_leaves_the_rest_for_later(self):
+        self.use_fake_agent()
+        out = self.run_cli("import", "--yes", "--max-cost", "0",
+                           "--pick", self.p1, "--pick", self.p4, code=4)
+        self.assertIn("-> left for later: the agent's cost limit ($0.00) "
+                      "is reached", out)
+        ledger = self.ledger()
+        self.assertEqual(ledger[self.p1]["verdict"], "applied")
+        self.assertEqual(ledger[self.p4]["verdict"], "failed")
+        self.assertIn("left for later", ledger[self.p4]["note"])
+        self.assertNotIn(self.p4, self.tried())    # not an attempt
+        self.assertFalse(os.path.exists(os.environ["FAKE_AGENT_LOG"]))
+        # the limit can be in diaspora.conf too, or the user's own
+        self.use_fake_agent("\tmax-cost = $0\n")
+        self.assertEqual(Config.load(Repo(self.ours)).agent.max_cost, 0.0)
+        self.use_fake_agent()
+        self.assertIsNone(Config.load(Repo(self.ours)).agent.max_cost)
+        with open(os.environ["DIASPORA_CONFIG"], "a") as handle:
+            handle.write("[agent]\n\tmax-cost = 2.5\n")
+        self.assertEqual(Config.load(Repo(self.ours)).agent.max_cost, 2.5)
+        with self.assertRaises(SystemExit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["-C", self.ours, "import", "--max-cost", "lots"])
+
+    def test_each_call_records_its_cost(self):
+        from diaspora import agent as A
+        from diaspora.agent import Agent
+        argv_log = os.path.join(self.tmp, "argv")
+        stub = os.path.join(self.tmp, "claude")
+        with open(stub, "w") as handle:
+            handle.write("#!%s\nimport json, sys\nsys.stdin.read()\n"
+                         "open(%r, 'a').write(' '.join(sys.argv[1:]) + "
+                         "'\\n')\nprint(json.dumps({'type': 'result', "
+                         "'structured_output': {'reply': 'ok'}, "
+                         "'total_cost_usd': 0.25}))\n"
+                         % (sys.executable, argv_log))
+        os.chmod(stub, 0o755)
+        self.local_conf("[agent]\n\tcommand = %s\n\tprotocol = claude\n"
+                        "\tmax-cost = 0.5\n" % stub)
+        logs = os.path.join(self.ours, ".git", "diaspora", "logs")
+        agent = Agent(Config.load(Repo(self.ours)).agent,
+                      os.path.join(logs, "discuss"))
+        for _ in range(3):
+            answer = agent.ask("discuss", "hi", {}, self.ours)
+        self.assertIsNone(answer)
+        self.assertEqual(agent.last_error,
+                         "the agent's cost limit ($0.50) is reached")
+        self.assertTrue(agent.budget_hit)
+        self.assertAlmostEqual(agent.cost, 0.5)
+        with open(argv_log) as handle:
+            calls = handle.read().splitlines()
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--max-budget-usd 0.50", calls[0])
+        self.assertIn("--max-budget-usd 0.25", calls[1])
+        self.assertEqual([c["cost"] for c in A.recent_calls(logs)],
+                         [0.25, 0.25])
+        self.assertEqual(A.spent(logs), (0.5, 2))
+        self.assertEqual(A.spent(logs, since=time.time() + 60), (0.0, 0))
+
+    def test_the_report(self):
+        from diaspora import notify as N
+        agent = mock.Mock(calls=3, cost=1.5, budget_hit=True,
+                          budget_note=lambda: "the limit")
+        events, subject, body = N.report(
+            "nvc", "master", "promoted",
+            [("done", "a" * 40, "up", "Fix a", ""),
+             ("failed", "b" * 40, "up", "Fix b", "conflicts in b.c")], agent)
+        self.assertEqual(events, ["failed", "budget", "imported"])
+        self.assertEqual(subject, "diaspora: nvc: 1 imported into master, "
+                         "1 failed (agent cost limit reached)")
+        self.assertIn("bbbbbbbbbb: conflicts in b.c", body)
+        self.assertIn("Agent: 3 calls, $1.50 - the limit.", body)
+        conf = N.parse([("on", "all"), ("command", "x 'y z'")])
+        self.assertEqual((conf.on, conf.commands), (N.EVENTS, [["x", "y z"]]))
+        with self.assertRaises(cli.DiasporaError):
+            N.parse([("colour", "red")])

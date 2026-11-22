@@ -114,6 +114,7 @@ class AgentConf:
     fix_attempts: int = 1
     triage_args: list = None
     port_args: list = None
+    max_cost: float = None              # dollars per diaspora command
 
     @property
     def enabled(self):
@@ -150,6 +151,20 @@ class AgentConf:
 # where Claude Code's installers put `claude`, under the user's home
 AGENT_PLACES = {"claude": (".local/bin/claude", ".claude/local/claude",
                            ".npm-global/bin/claude", "bin/claude")}
+
+
+def parse_cost(text, what):
+    """A dollar amount ("5", "$2.50"); None for none."""
+    if text is None or str(text).strip().lower() in ("", "none", "off"):
+        return None
+    try:
+        value = float(str(text).strip().lstrip("$"))
+    except ValueError:
+        raise DiasporaError("%s: %r is not an amount of dollars"
+                            % (what, text))
+    if value < 0:
+        raise DiasporaError("%s: must not be negative" % what)
+    return value
 
 
 class Config:
@@ -388,6 +403,12 @@ class Config:
         self.export_exclude = PathSet(words("export", "", "exclude"))
         self.export_paths = PathSet(words("export", "", "paths"))
 
+        # [notify]: read by notify.settings()
+        self.notify_entries = [
+            (key, value) for (sec, _sub), keys in self._sec.items()
+            if sec == "notify" for key, values in keys.items()
+            for value in values]
+
         a = "agent"
         command = split_words(self._values(a, "", "command"))
         if not command:
@@ -407,6 +428,14 @@ class Config:
         if triage not in ("auto", "all", "off"):
             self._err("agent.triage must be auto, all or off")
         t_args, p_args = one(a, "", "triage-args"), one(a, "", "port-args")
+        max_cost = one(a, "", "max-cost")
+        if max_cost is None:
+            # not named here: the user's own limit, if any
+            from .userconf import UserConf
+            try:
+                max_cost = UserConf.load().agent_max_cost
+            except DiasporaError:
+                max_cost = None
         self.agent = AgentConf(
             command=command, protocol=protocol, triage=triage,
             port=parse_bool(one(a, "", "port", "true"), "agent.port"),
@@ -419,7 +448,8 @@ class Config:
                                    "agent.timeout"),
             fix_attempts=int(one(a, "", "fix-attempts", "1")),
             triage_args=t_args.split() if t_args is not None else None,
-            port_args=p_args.split() if p_args is not None else None)
+            port_args=p_args.split() if p_args is not None else None,
+            max_cost=parse_cost(max_cost, "agent.max-cost"))
 
     def _levels(self, section, sub, key):
         words = self._words(section, sub, key)

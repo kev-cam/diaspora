@@ -91,6 +91,14 @@ offer).
      agent ports the *intent* of the change into your code, tests included.
      With no agent, the run stops and you resolve it by hand
      (`diaspora continue`).
+   - A conflict is also looked into: which of the peer's earlier commits
+     last changed the conflicting lines and are not here (rejected,
+     deferred, never picked)? Those are named ("builds on 3f2a1c9d10
+     "Rename x" (rejected)") in the run's output, the ledger note,
+     `diaspora.log`, `diaspora show` and the page, and the agent is told
+     of them. The page's **Bring both in** marks them for the next import
+     with the commit; on the command line, `diaspora import --pick` both
+     (`diaspora reopen` a rejected one first).
    - The **test levels required** for that kind of change are run. On a
      failure the agent gets one attempt to repair the import; if it still
      fails the import is dropped from the branch and recorded as failed.
@@ -158,7 +166,7 @@ autotools and CMake, and a fork that shares no git history with its peer
 | `ignore` | kinds not listed at all | `docs ci style` |
 | `export` | kinds offered to peers | `bugfix security perf` |
 | `max-lines` | a bigger change is listed for review, not suggested | no limit |
-| `strategy` | `each`: test every import; `batch`: test them together, and one by one only if that fails | `each` |
+| `strategy` | `each`: test every import; `batch`: test them together, and if that fails find the import that breaks them by bisecting | `each` |
 | `promote` | `ask`, `yes` or `no`: copy what passed to the target | `ask` |
 | `workspace` | `worktree` (separate, kept between runs) or `inplace` (your checkout, which must be clean) | `worktree` |
 | `worktree`, `build` | where the worktree and its build directory live | `~/.cache/diaspora/<repo>/` |
@@ -230,6 +238,17 @@ one peer. The most specific line wins: the peer's kind, the kind, the
 peer's default (`test =` in its `[peer]` section), the default. With just
 `default = full-regression`, the full regression is the gate for
 everything.
+
+#### `strategy = batch`: one run of the suite, and bisecting
+
+With `batch` the imports are tested together, once. When that fails,
+diaspora bisects them: it tests the first half, then a quarter, and so on
+(about log2 N runs for N imports) to find the first import with which the
+suite fails. That one, on top of the imports before it (which passed
+together), gets the agent's repair attempts; if it still fails it is left
+out. The imports after it are put back on top and tested again, and
+bisected again if they fail. The imports before it are done. For a suite
+that takes hours this is the difference between a night and a week.
 
 #### A suite that already has failures
 
@@ -323,6 +342,7 @@ directory, job counts, which agent.
 | `fix-attempts` | repair attempts after a failed test | 1 |
 | `model`, `triage-model` | models for porting and for triage | the agent's own default |
 | `timeout` | per agent call | `30m` |
+| `max-cost` | dollars the agent may spend in one diaspora command (an import, a plan, a job of the page); `--max-cost` overrides it | `[agent] max-cost` in `~/.config/diaspora`, else no limit |
 | `triage-args`, `port-args` | replace the tool permissions passed to `claude` | see below |
 
 Triage answers are cached in `.git/diaspora/triage.json`, so a commit is
@@ -333,9 +353,20 @@ the agent to build and run tests while porting, widen `port-args`.
 
 Prompts and answers are kept under `.git/diaspora/logs/`, with a record of
 each call (`*.running` while it works: its pid, Claude Code session and
-what it is about; `*.call` after), and the cost of a run is printed at its
-end. The page's **Agent** button shows them, with live transcripts and a
+what it is about; `*.call` after, with what it cost), and the cost of a
+run is printed at its end. The page's **Agent** button shows them, with
+what each cost and what today's calls came to, live transcripts and a
 Kill.
+
+**A cost limit.** With `max-cost` (or `--max-cost 5`) diaspora stops
+calling the agent once its calls in that command reach the limit, and
+tells Claude Code what is left of it on every call (`--max-budget-usd`),
+so that no single call runs far past it. Commits that apply as they are
+still go in and are tested. Those that need the agent (a conflict, code
+rewritten here, a discussion to follow) are left out as "left for later",
+offered again next time and not entered in `diaspora.log` (they were not
+tried). A failing test is not repaired. The run's summary, the cron
+report and the notice say that the limit was reached.
 
 Any other program can be the agent. It is run as `<command> triage|port|fix`
 in the directory to work in, gets the prompt on standard input and the
@@ -550,6 +581,38 @@ MAILTO=me@example.org
 30 1 * * *  $HOME/bin/diaspora-cron VACASK xyce
 ```
 
+### Notices: e-mail, net-chat, ...
+
+A `[notify]` section, in `~/.config/diaspora` (yours alone), in
+`diaspora.local.conf` (this clone) or in `diaspora.conf` (everyone's), says
+whom to tell when a run needs someone:
+
+```
+[notify]
+	email = me@example.org             # repeatable; through sendmail
+	command = net-chat post Simulator  # repeatable
+	on = ready waiting failed budget error
+```
+
+| event | when |
+|-------|------|
+| `ready` | a run is finished and waits to be promoted |
+| `waiting` | a run stopped: a conflict to resolve, a test that fails without the import, a run interrupted (told every night until it is finished) |
+| `failed` | commits failed: conflicts, new failing tests |
+| `budget` | the agent's cost limit was reached |
+| `error` | the unattended run could not be done |
+| `imported` | commits were imported (off by default; `on = all` is every event) |
+
+A `command` gets the one-line subject as its last argument and the whole
+notice (what the cron report says) on standard input, with
+`$DIASPORA_EVENT` and `$DIASPORA_REPO` set. Mail goes through `sendmail`;
+`smtp = host[:port]` sends it to a server instead, `from = ...` sets the
+sender, `sendmail = PATH` names another program. Notices go out for runs
+nobody is watching: `diaspora auto --cron`, the page (`diaspora gui`),
+and commands not run at a terminal; `--notify` sends them from a terminal
+too, `--no-notify` not at all. A notice that cannot be sent is a warning,
+never a failed run.
+
 ## Your repositories: `~/.config/diaspora`
 
 List the repositories diaspora looks after in `~/.config/diaspora` (same
@@ -665,7 +728,17 @@ its output, its answer), following live while it works. **Kill** stops a
 call and whatever it started; diaspora carries on as if the agent had
 failed: a port or repair counts as failed (the commit is left out and
 offered again), a discussion gets no answer. The Discuss dialog and the
-run panel link to the transcript of the call they are waiting on.
+run panel link to the transcript of the call they are waiting on. Each
+call shows what it cost, and the list starts with what today's calls came
+to and the cost limit (`diaspora gui --max-cost 5` sets one for each job
+the page starts).
+
+A commit whose cherry-pick conflicted because it builds on earlier peer
+commits we do not have shows them ("builds on 3f2a1c9d10 "Rename x"
+(rejected)") in its row and in the run panel. **Bring both in** puts them
+in the list, just before it, and marks them all for import (a rejected one
+too: its import replaces that verdict); Import then takes them in the
+peer's order.
 (diaspora names each Claude Code session, `--session-id`, so it knows
 which transcript under `~/.claude/projects` is whose; another agent
 command leaves just its prompt and answer.)

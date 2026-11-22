@@ -7,6 +7,18 @@
 # there is nothing to import; otherwise one line per planned commit (applied,
 # adapted, failed, ...), whether the plan stopped and why, and its log file
 # (the full output, in ~/.cache/diaspora/<repo>-<hash>/auto/).
+#
+# For a word only when someone is needed (a run waits, commits failed, the
+# agent's cost limit was reached), by mail or net-chat, and a limit on what
+# the agent may spend each night, add to ~/.config/diaspora:
+#
+#   [agent]
+#       max-cost = 3
+#   [notify]
+#       email = me@example.org
+#       command = net-chat post Simulator
+#
+# and set MAILTO="" to stop cron's own mail.
 MAILTO=me@example.org
 
 # m  h  dom mon dow  command
