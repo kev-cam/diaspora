@@ -631,6 +631,11 @@ ready to promote), and diaspora started outside a repository,
 or in one without a `diaspora.conf`, asks which of them to work on (on a
 terminal; otherwise it says to use `-C`). `diaspora gui` started that way
 offers the list on the page, and its header switches between them.
+Each repository keeps its own list, marks, log and job on the page:
+switching loses none of them, and a scan or run in one goes on while
+you work in another (the switcher says what each is doing). A project
+that spans several repositories can be imported into all of them
+from one page.
 You need not write it: the first time diaspora is used in a repository
 that has a `diaspora.conf` (from inside it, or a worktree of it, or with
 `-C <path>`), it adds the repository under its directory name, making the

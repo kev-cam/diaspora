@@ -1658,6 +1658,51 @@ class GuiTests(World):
                                                "clear": True})
         self.assertEqual(out["thread"], [])
 
+    def test_each_repository_keeps_its_own(self):
+        import threading
+        other = os.path.join(self.tmp, "other")
+        git(self.tmp, "clone", "-q", self.ours, other)
+        conf = os.environ["DIASPORA_CONFIG"]
+        os.makedirs(os.path.dirname(conf), exist_ok=True)
+        with open(conf, "w") as handle:
+            handle.write('[repo "ours"]\n\tpath = %s\n[repo "other"]\n'
+                         '\tpath = %s\n' % (self.ours, other))
+        self.post("/api/mark", {"commits": [self.p1], "mark": "accept"})
+        first = self.app.current
+        # a job that goes on in ours while the page shows the other
+        go = threading.Event()
+        first.start("long job", go.wait, 60)
+        self.addCleanup(go.set)
+        self.assertEqual(self.call("/api/repo", {"name": "other"})[0], 200)
+        self.app.wait()                         # the other's scan
+        self.assertIsNot(self.app.current, first)
+        state = self.state()
+        self.assertEqual(state["repo"], other)
+        self.assertFalse(state["busy"])
+        self.assertEqual(state["elsewhere"], ["ours: long job"])
+        self.assertIsNone(next(c for c in state["commits"]
+                               if c["commit"] == self.p1)["mark"])
+        self.assertIn("working on %s" % other, "\n".join(state["log"]))
+        repos = {r["name"]: r for r in state["repos"]}
+        self.assertEqual(repos["ours"]["job"], "long job")
+        self.assertEqual(repos["ours"]["marked"], 1)
+        self.assertTrue(repos["other"]["current"])
+        # marks, list and log of each stay with it
+        self.post("/api/mark", {"commits": [self.p5], "mark": "reject"})
+        go.set()
+        first.wait()
+        code, state = self.call("/api/repo", {"name": "ours"})
+        self.assertEqual(code, 200, state)
+        self.assertIs(self.app.current, first)
+        # (the page had the other's log: it gets all of ours again)
+        code, state = self.call("/api/state?since=999&repo=" + other)
+        marks = {c["commit"]: c["mark"] for c in state["commits"]}
+        self.assertEqual(marks[self.p1], "accept")
+        self.assertIsNone(marks[self.p5])
+        self.assertEqual(state["job"]["name"], "long job")
+        self.assertNotIn("working on", "\n".join(state["log"]))
+        self.assertIn("== long job", "\n".join(state["log"]))
+
     def test_bring_both_in(self):
         q1 = self.commit(self.peer, "Rename line4", {
             "src/b.c": "line1\nline2 peer fix\nline3\nline4 renamed\n"

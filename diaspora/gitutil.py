@@ -4,6 +4,7 @@
 import os
 import re
 import subprocess
+import threading
 
 
 class DiasporaError(Exception):
@@ -83,16 +84,21 @@ def shared_with_me(top):
 
 def trust(path):
     """Tell git (ours and every child's) that `path` is safe, as
-    `git config --global --add safe.directory` would, for this run only."""
-    count = int(os.environ.get("GIT_CONFIG_COUNT", "0") or 0)
-    for i in range(count):
-        if (os.environ.get("GIT_CONFIG_KEY_%d" % i) == "safe.directory" and
-                os.environ.get("GIT_CONFIG_VALUE_%d" % i) == path):
-            return False
-    os.environ["GIT_CONFIG_KEY_%d" % count] = "safe.directory"
-    os.environ["GIT_CONFIG_VALUE_%d" % count] = path
-    os.environ["GIT_CONFIG_COUNT"] = str(count + 1)
-    return True
+    `git config --global --add safe.directory` would, for this run only.
+    (Locked: the page runs jobs in several repositories at once.)"""
+    with _TRUST_LOCK:
+        count = int(os.environ.get("GIT_CONFIG_COUNT", "0") or 0)
+        for i in range(count):
+            if (os.environ.get("GIT_CONFIG_KEY_%d" % i) == "safe.directory"
+                    and os.environ.get("GIT_CONFIG_VALUE_%d" % i) == path):
+                return False
+        os.environ["GIT_CONFIG_KEY_%d" % count] = "safe.directory"
+        os.environ["GIT_CONFIG_VALUE_%d" % count] = path
+        os.environ["GIT_CONFIG_COUNT"] = str(count + 1)
+        return True
+
+
+_TRUST_LOCK = threading.Lock()
 
 
 class NotYours(DiasporaError):

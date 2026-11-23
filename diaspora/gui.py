@@ -18,6 +18,7 @@ machine, so other users of the machine and web pages cannot drive it.
 
 import argparse
 import collections
+import copy
 import http.server
 import json
 import os
@@ -87,10 +88,122 @@ class PageUI(UI):
 
 
 class App:
+    """The page's server side.  Every repository opened on the page gets
+    a Desk of its own (its list, marks, job and log), so switching to
+    another loses nothing, and a job in one goes on while you work in
+    another: vamos spans nvc, VACASK, iverilog and xyce at once."""
+
     def __init__(self, repo, args):
         from . import cli           # (cli imports this module)
+        self.cli, self.args = cli, args
+        self.desks = {}             # realpath of the top -> Desk
+        self.current = None
+        self.lock = threading.Lock()
+        self.idle_ui = PageUI()     # what is said before one is picked
+        if repo is not None:
+            self.current = self._desk(repo, first=True)
+
+    def _desk(self, repo, first=False):
+        key = os.path.realpath(repo.top)
+        with self.lock:
+            desk = self.desks.get(key)
+            if desk is None:
+                desk = self.desks[key] = Desk(repo, self.args, self.cli,
+                                              first)
+            return desk
+
+    def __getattr__(self, name):
+        # (what the page does is done at the repository it shows)
+        current = self.__dict__.get("current")
+        if current is None:
+            raise AttributeError(name)
+        return getattr(current, name)
+
+    @property
+    def repo(self):
+        return self.current.repo if self.current is not None else None
+
+    def desk(self):
+        if self.current is None:
+            raise DiasporaError("pick a repository first")
+        return self.current
+
+    def busy_desks(self):
+        return [d for d in list(self.desks.values()) if d.busy()]
+
+    # -- which repository ----------------------------------------------------------
+    def repos(self):
+        """The repositories of ~/.config/diaspora (and those open now),
+        with what each is doing on the page."""
+        user = UserConf.load()
+        here = os.path.realpath(self.repo.top) if self.repo else None
+        out, seen = [], set()
+        for name, where, note in user.listing():
+            key = os.path.realpath(where)
+            seen.add(key)
+            out.append(self._entry(name, where, note, key, key == here))
+        for key, desk in list(self.desks.items()):
+            if key not in seen:
+                top = desk.repo.top
+                out.insert(0, self._entry(os.path.basename(top), top, "",
+                                          key, key == here))
+        return out
+
+    def _entry(self, name, where, note, key, current):
+        desk = self.desks.get(key)
+        run = "" if note == "missing" else self.cli.run_state(where)
+        return {"name": name, "path": where, "note": note, "run": run,
+                "current": current,
+                "job": desk.job["name"] if desk and desk.busy() else "",
+                "marked": len(desk.marks) if desk else 0}
+
+    def switch(self, name):
+        """Show another repository (one of repos()); whatever runs in the
+        one shown before goes on."""
+        hit = [r for r in self.repos() if r["name"] == name]
+        if not hit:
+            raise DiasporaError("no repository called %r" % name)
+        if hit[0]["note"]:
+            raise DiasporaError("%s: %s" % (name, hit[0]["note"]))
+        desk = self.desks.get(os.path.realpath(hit[0]["path"]))
+        if desk is None:
+            repo = Repo(hit[0]["path"])
+            repo.check_writable()
+            Config.load(repo)              # it must have a diaspora.conf
+            desk = self._desk(repo)
+            desk.ui.say("== working on %s" % repo.top)
+        self.current = desk
+        if desk.scanned is None and not desk.busy():
+            desk.start("fetch and scan" if desk.fetch else "scan",
+                       desk.do_scan, desk.fetch)
+
+    def state(self, since=0, repo=None):
+        """What the page shows.  `repo`: the repository whose log the page
+        has up to `since` (another's, just after a switch: all of it)."""
+        if self.current is None:
+            count, lines = self.idle_ui.since(since)
+            return {"repo": None, "repos": self.repos(), "commits": [],
+                    "run": None, "busy": False, "log": lines,
+                    "log_count": count, "scanned": None, "job": None,
+                    "peers": [], "tests": [], "agent_cost": 0,
+                    "elsewhere": []}
+        desk = self.current
+        if repo is not None and repo != desk.repo.top:
+            since = 0
+        out = desk.state(since)
+        out["repos"] = self.repos()
+        out["elsewhere"] = ["%s: %s" % (r["name"], r["job"])
+                            for r in out["repos"]
+                            if r["job"] and not r["current"]]
+        return out
+
+
+class Desk:
+    """One repository on the page: its candidates, marks, job and log."""
+
+    def __init__(self, repo, args, cli, first=True):
         self.cli = cli
-        self.repo, self.args = repo, args
+        self.repo, self._args, self.first = repo, args, first
         self.ui = PageUI()
         self.lock = threading.Lock()
         self.job = None             # {"name", "started", "done", "error"}
@@ -104,42 +217,15 @@ class App:
         self.extra = {}             # sha -> (Commit, for sha): Bring both in
         self.fetch = not getattr(args, "no_fetch", False)
 
-    # -- which repository ----------------------------------------------------------
-    def repos(self):
-        """The repositories of ~/.config/diaspora (and the one open now)."""
-        user = UserConf.load()
-        here = self.repo.top if self.repo is not None else None
-        out = [{"name": name, "path": where, "note": note,
-                "run": "" if note == "missing" else self.cli.run_state(where),
-                "current": where == here}
-               for name, where, note in user.listing()]
-        if here and not any(r["current"] for r in out):
-            out.insert(0, {"name": os.path.basename(here), "path": here,
-                           "note": "", "run": "", "current": True})
-        return out
-
-    def switch(self, name):
-        """Work on another repository (one of repos())."""
-        if self.busy():
-            raise DiasporaError("busy: %s is still running" % self.job["name"])
-        hit = [r for r in self.repos() if r["name"] == name]
-        if not hit:
-            raise DiasporaError("no repository called %r" % name)
-        if hit[0]["note"]:
-            raise DiasporaError("%s: %s" % (name, hit[0]["note"]))
-        repo = Repo(hit[0]["path"])
-        repo.check_writable()
-        Config.load(repo)                  # it must have a diaspora.conf
-        self.repo = repo
-        self.args.target = None             # (named for the first one only)
-        self.args.here = False
-        self.commits, self.scanned = [], None
-        self.marks.clear()
-        self.notes.clear()
-        self.ui.say("")
-        self.ui.say("== now working on %s" % repo.top)
-        self.start("fetch and scan" if self.fetch else "scan", self.do_scan,
-                   self.fetch)
+    @property
+    def args(self):
+        """The page's options (--target and --here name the branch of the
+        repository it was started in, not of the others)."""
+        if self.first:
+            return self._args
+        args = copy.copy(self._args)
+        args.target, args.here = None, False
+        return args
 
     # -- helpers ----------------------------------------------------------------
     def conf(self):
@@ -164,7 +250,7 @@ class App:
             raise DiasporaError("pick a repository first")
         return os.path.join(self.repo.state, "session.json")
 
-    # -- jobs (one at a time, in a thread) --------------------------------------
+    # -- jobs (one at a time per repository, in a thread) ----------------------
     def busy(self):
         return self.job is not None and not self.job["done"]
 
@@ -400,13 +486,6 @@ class App:
 
     # -- what the page sees ------------------------------------------------------
     def state(self, since=0):
-        if self.repo is None:
-            count, lines = self.ui.since(since)
-            return {"repo": None, "repos": self.repos(), "commits": [],
-                    "run": None, "busy": self.busy(), "log": lines,
-                    "log_count": count, "scanned": None,
-                    "job": dict(self.job) if self.job else None,
-                    "peers": [], "tests": [], "agent_cost": 0}
         conf = self.conf()
         target = self.target(conf)
         log = T.Log.at(self.repo, target, conf.log)
@@ -462,7 +541,6 @@ class App:
             "job": dict(self.job) if self.job else None,
             "busy": self.busy(), "log": lines, "log_count": count,
             "agent_cost": round(self.agent_cost, 2),
-            "repos": self.repos(),
             "agent_calls": A.running_calls(self.logs()),
         }
 
@@ -745,30 +823,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if url.path == "/":
                 return self._send(200, PAGE.replace("@TOKEN@", self.token),
                                   "text/html")
-            if url.path != "/api/state" and self.app.repo is None:
-                raise DiasporaError("pick a repository first")
             if url.path == "/api/state":
                 since = int((query.get("since") or ["0"])[0])
-                return self._json(200, self.app.state(since))
+                return self._json(200, self.app.state(
+                    since, (query.get("repo") or [None])[0]))
+            desk = self.app.desk()      # (this request's, if you switch)
             if url.path == "/api/plan":
-                return self._json(200, self.app.plan(
+                return self._json(200, desk.plan(
                     (query.get("review") or ["0"])[0] == "1",
                     int((query.get("size") or ["8"])[0] or 0)))
             if url.path == "/api/tests":
-                return self._json(200, self.app.tests_text())
+                return self._json(200, desk.tests_text())
             if url.path == "/api/runlog":
-                return self._json(200, self.app.run_log(
+                return self._json(200, desk.run_log(
                     (query.get("commit") or [""])[0]))
             if url.path == "/api/calls":
-                return self._json(200, self.app.calls())
+                return self._json(200, desk.calls())
             if url.path == "/api/transcript":
-                return self._json(200, self.app.transcript(
+                return self._json(200, desk.transcript(
                     (query.get("call") or [""])[0]))
             if url.path == "/api/discuss":
-                return self._json(200, self.app.discussion(
+                return self._json(200, desk.discussion(
                     (query.get("commit") or [""])[0]))
             if url.path == "/api/show":
-                return self._json(200, self.app.show(
+                return self._json(200, desk.show(
                     (query.get("commit") or [""])[0],
                     (query.get("diff") or ["0"])[0] == "1"))
             return self._send(404, "not found\n", "text/plain")
@@ -787,13 +865,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size) or b"{}")
         except ValueError:
             return self._json(400, {"error": "bad JSON"})
-        app = self.app
         try:
             if url.path == "/api/repo":
-                app.switch(body.get("name", ""))
-            elif self.app.repo is None:
-                raise DiasporaError("pick a repository first")
-            elif url.path == "/api/mark":
+                return self._json(200, self.app.switch(body.get("name", ""))
+                                  or {"ok": True})
+            app = self.app.desk()       # (this request's, if you switch)
+            if url.path == "/api/mark":
                 app.mark(body.get("commits") or [], body.get("mark"),
                          body.get("why", ""))
             elif url.path == "/api/scan":
@@ -845,8 +922,9 @@ def serve(repo, args, ui):
     Handler.hosts = ("127.0.0.1:%d" % port, "localhost:%d" % port)
     url = "http://127.0.0.1:%d/?token=%s" % (port, token)
     if repo is not None:
-        app.start("fetch and scan" if app.fetch else "scan", app.do_scan,
-                  app.fetch)
+        desk = app.desk()
+        desk.start("fetch and scan" if desk.fetch else "scan", desk.do_scan,
+                   desk.fetch)
         ui.say("diaspora gui for %s at" % repo.top)
     else:
         ui.say("diaspora gui (pick the repository on the page) at")
@@ -861,9 +939,10 @@ def serve(repo, args, ui):
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        if app.busy():
-            ui.warn("stopped while %s was running; `diaspora status` shows "
-                    "where the run is" % app.job["name"])
+        for desk in app.busy_desks():
+            ui.warn("%s: stopped while %s was running; `diaspora status` "
+                    "there shows where the run is" % (desk.repo.top,
+                                                       desk.job["name"]))
     finally:
         server.server_close()
     return 0
@@ -1119,6 +1198,7 @@ dialog pre { margin: 0; padding: 12px 14px; font-family: var(--mono); font-size:
 "use strict";
 const TOKEN = "@TOKEN@";
 let S = null, logCount = 0, logOpen = false, wasBusy = false, shown = null;
+let logRepo = null;   // whose log the page shows (each repository keeps its own)
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1494,23 +1574,26 @@ function renderRun() {
 
 function renderRepos() {
   const sel = $("repo"), repos = S.repos || [];
-  const key = repos.map(r => r.name + (r.current ? "*" : "")).join(",");
+  // what each is doing: a job on the page, a run, marks waiting for Import
+  const doing = r => r.job ? r.job + " …" : r.run ? r.run :
+    r.marked ? `${r.marked} marked` : "";
+  const key = repos.map(r => r.name + (r.current ? "*" : "") + doing(r)).join(",");
   if (sel.dataset.key !== key) {
     sel.dataset.key = key;
     sel.innerHTML = (S.repo ? "" : '<option value="">choose …</option>') +
       repos.map(r => `<option value="${esc(r.name)}" ${r.current ? "selected" : ""} ${
-        r.note ? "disabled" : ""}>${esc(r.name)}${r.note ? " (" + esc(r.note) + ")" : ""}</option>`).join("");
+        r.note ? "disabled" : ""}>${esc(r.name)}${r.note ? " (" + esc(r.note) + ")" :
+        doing(r) ? " — " + esc(doing(r)) : ""}</option>`).join("");
   }
   sel.hidden = repos.length < 2 && !!S.repo;
-  sel.disabled = S.busy;
   const pick = $("pick");
   pick.hidden = !!S.repo;
   $("work").hidden = !S.repo;
   if (!S.repo) {
     pick.innerHTML = `<h2>Which repository?</h2>` + (repos.length ? repos.map(r =>
-      `<div class="repo"><button data-repo="${esc(r.name)}" ${r.note || S.busy ? "disabled" : ""}>${
+      `<div class="repo"><button data-repo="${esc(r.name)}" ${r.note ? "disabled" : ""}>${
         esc(r.name)}</button><code>${esc(r.path)}</code><span class="dim">${
-        esc([r.note, r.run].filter(Boolean).join(", "))}</span></div>`).join("") :
+        esc([r.note, doing(r)].filter(Boolean).join(", "))}</span></div>`).join("") :
       `<p class="dim">No repositories listed in ~/.config/diaspora. Add some:</p>
        <pre>[repo "name"]\n    path = /path/to/checkout</pre>`);
   }
@@ -1550,6 +1633,7 @@ function renderAll() {
     st = (st ? st + " · " : "") + "a run is waiting";
   if (S.reading) st += ` · the agent is reading ${S.reading} commit${S.reading > 1 ? "s" : ""}`;
   if (S.agent_cost) st += ` · agent $${S.agent_cost.toFixed(2)}`;
+  if ((S.elsewhere || []).length) st += " · also running: " + S.elsewhere.join(", ");
   $("status").textContent = st;
   $("status").className = "status" + (j && j.error ? " err" : "");
   $("fetch").disabled = $("rescan").disabled = $("auto").disabled = S.busy;
@@ -1557,8 +1641,14 @@ function renderAll() {
 
 async function refresh() {
   try {
-    S = await api("/api/state?since=" + logCount);
+    S = await api("/api/state?since=" + logCount +
+      (logRepo ? "&repo=" + encodeURIComponent(logRepo) : ""));
   } catch (e) { $("status").textContent = "lost the server: " + e.message; return; }
+  if (S.repo !== logRepo) {          // switched: that repository's log, all of it
+    $("log").textContent = "";
+    logRepo = S.repo;
+    wasBusy = false;
+  }
   if (S.log.length) {
     const log = $("log"), stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
     log.textContent += S.log.join("\n") + "\n";
