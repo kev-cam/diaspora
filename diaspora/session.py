@@ -247,6 +247,9 @@ class Session:
             "id": sid, "dir": direction, "target": target, "base": base,
             "branch": branch, "stage": "running", "restore": None,
             "peer": peer.name if peer else None,
+            # the run's own: `continue` is another command, with the
+            # strategy of the configuration
+            "strategy": self.conf.strategy,
             "verdicts": list(verdicts), "entries": [],
             "ledger_commit": False,
             "items": [dict({"peer": c.peer, "sha": c.sha,
@@ -274,7 +277,9 @@ class Session:
 
     def _run(self):
         items = self.data["items"]
-        each = self.conf.strategy == "each"
+        # (a run from before the strategy was kept with it: the
+        # configuration's)
+        each = self.data.get("strategy", self.conf.strategy) == "each"
         if self.data.get("bisect_tip"):
             # stopped while bisecting: the branch holds only some imports
             self.ws.git("reset", "--quiet", "--hard", self.data["bisect_tip"])

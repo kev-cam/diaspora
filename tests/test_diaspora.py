@@ -717,6 +717,31 @@ class ImportTests(World):
         self.assertEqual(entry["verdict"], "adapted")
         self.assertEqual(entry["note"], "conflicts resolved by hand")
 
+    def test_a_batch_run_is_still_one_when_continued(self):
+        """The strategy belongs to the run.  One started as a batch and
+        stopped (here: at a conflict) is tested as a batch when it goes on:
+        import by import, each test would run on the tip that holds all of
+        them, and the first import would be blamed for the one that
+        breaks."""
+        found, _ = self.candidates()
+        session = self.session(interactive=True)
+        session.conf.strategy = "batch"             # import --strategy batch
+        self.assertEqual(session.start("import", "main", [
+            found[self.p1], found[self.p5], found[self.p4]]), "paused")
+        ws = session.ws.path
+        with open(os.path.join(ws, "src/b.c"), "w") as handle:
+            handle.write("line1\nline2 both\nline3\nline4\nline5\n")
+        git(ws, "add", "src/b.c")
+        again = self.session(interactive=True).load()
+        self.assertEqual(again.conf.strategy, "each")   # continue: no option
+        self.assertEqual(again.resume(), "promoted")
+        ledger = self.ledger()
+        self.assertEqual({sha: ledger[sha]["verdict"] for sha in (
+            self.p1, self.p5, self.p4)}, {
+            self.p1: "applied", self.p5: "failed", self.p4: "adapted"})
+        self.assertIn("the batch of 3 failed test regress; bisecting it "
+                      "found this import", self.tried()[self.p5][0])
+
     def test_leftover_markers_are_refused(self):
         found, _ = self.candidates()
         session = self.session(interactive=True)
